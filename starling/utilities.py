@@ -28,6 +28,16 @@ _ROOT = os.path.abspath(os.path.dirname(__file__))
 # its own (starling.structure.coordinates.SMACOF_FLOAT32_MATMUL_PRECISION).
 MODEL_FLOAT32_MATMUL_PRECISION: Final[str] = "high"
 
+# Geometry of an ideal alpha-helix traced through its C-alpha atoms: each
+# residue rises 1.5 A along the helix axis and turns 100 degrees about it (3.6
+# residues per turn; Pauling, Corey & Branson (1951) PNAS 37:205), on a
+# cylinder of radius 2.3 A (the C-alpha radius of an alpha-helix; Barlow &
+# Thornton (1988) J. Mol. Biol. 201:601). These give C-alpha distances of 3.83,
+# 5.43, 5.05 and 6.20 A between residues i and i+1, i+2, i+3 and i+4.
+IDEAL_HELIX_RISE_PER_RESIDUE: Final[float] = 1.5
+IDEAL_HELIX_ANGLE_PER_RESIDUE_DEG: Final[float] = 100.0
+IDEAL_HELIX_RADIUS: Final[float] = 2.3
+
 
 def get_data(path):
     return os.path.join(_ROOT, "data", path)
@@ -732,27 +742,73 @@ def check_distance_map_for_error(
     return bool(np.any((distance_map > max_possible_dist) & mask))
 
 
-def helix_dm(L: int, rise_per_res=1.5, angle_per_res_deg=100, radius=2.3):
+def helix_coordinates(
+    L: int,
+    rise_per_res: float = IDEAL_HELIX_RISE_PER_RESIDUE,
+    angle_per_res_deg: float = IDEAL_HELIX_ANGLE_PER_RESIDUE_DEG,
+    radius: float = IDEAL_HELIX_RADIUS,
+) -> np.ndarray:
     """
-    Generate an L x L distance matrix for an alpha-helix made of L residues.
+    Generate C-alpha coordinates for an ideal, right-handed alpha-helix.
 
-    Parameters:
-    - L: number of residues
-    - rise_per_res: Ångstroms rise per residue along the helix axis
-    - angle_per_res_deg: degrees of rotation per residue
-    - radius: radius of the helix in Ångstroms
+    The helix runs along +z and turns counter-clockwise (looking down from
+    +z) as it rises, which makes it right-handed for positive
+    ``angle_per_res_deg``. The defaults are the alpha-helix geometry described
+    next to IDEAL_HELIX_RISE_PER_RESIDUE.
 
-    Returns:
-    - D: (L, L) distance matrix (float32)
+    Parameters
+    ----------
+    L : int
+        Number of residues.
+    rise_per_res : float, optional
+        Rise per residue along the helix axis in Angstroms. Default 1.5.
+    angle_per_res_deg : float, optional
+        Rotation per residue about the helix axis in degrees. Default 100.
+    radius : float, optional
+        Radius of the helix in Angstroms. Default 2.3.
+
+    Returns
+    -------
+    np.ndarray
+        Coordinates in Angstroms, shape (L, 3), float64.
     """
-    angles = np.deg2rad(np.arange(L) * angle_per_res_deg)  # shape (L,)
-    z = np.arange(L) * rise_per_res
-    x = radius * np.cos(angles)
-    y = radius * np.sin(angles)
+    angles = np.deg2rad(np.arange(L) * angle_per_res_deg)
+    return np.stack(
+        [radius * np.cos(angles), radius * np.sin(angles), np.arange(L) * rise_per_res],
+        axis=1,
+    )
 
-    coords = np.stack([x, y, z], axis=1)  # shape (L, 3)
+
+def helix_dm(
+    L: int,
+    rise_per_res: float = IDEAL_HELIX_RISE_PER_RESIDUE,
+    angle_per_res_deg: float = IDEAL_HELIX_ANGLE_PER_RESIDUE_DEG,
+    radius: float = IDEAL_HELIX_RADIUS,
+) -> np.ndarray:
+    """
+    Generate an L x L C-alpha distance matrix for an alpha-helix made of L residues.
+
+    This is the distance matrix of the coordinates helix_coordinates()
+    returns for the same arguments.
+
+    Parameters
+    ----------
+    L : int
+        Number of residues.
+    rise_per_res : float, optional
+        Rise per residue along the helix axis in Angstroms. Default 1.5.
+    angle_per_res_deg : float, optional
+        Rotation per residue about the helix axis in degrees. Default 100.
+    radius : float, optional
+        Radius of the helix in Angstroms. Default 2.3.
+
+    Returns
+    -------
+    np.ndarray
+        Distance matrix in Angstroms, shape (L, L), float32.
+    """
+    coords = helix_coordinates(L, rise_per_res, angle_per_res_deg, radius)
 
     # Compute pairwise Euclidean distances
     diff = coords[:, None, :] - coords[None, :, :]  # (L, L, 3)
-    D = np.linalg.norm(diff, axis=-1).astype(np.float32)  # (L, L)
-    return D
+    return np.linalg.norm(diff, axis=-1).astype(np.float32)  # (L, L)

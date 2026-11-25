@@ -23,6 +23,7 @@
       get_data
       get_macOS_version
       get_off_diagonals
+      helix_coordinates
       helix_dm
       parse_output_path
       read_starling_ensemble

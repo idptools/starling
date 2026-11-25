@@ -22,6 +22,8 @@ starling.inference.constraints.MultiConstraint
       ~MultiConstraint.cosine_weight
       ~MultiConstraint.get_adaptive_clip_threshold
       ~MultiConstraint.get_time_scale
+      ~MultiConstraint.guide
+      ~MultiConstraint.helical_regions
       ~MultiConstraint.initialize
       ~MultiConstraint.should_apply_guidance
    

@@ -22,6 +22,8 @@ starling.inference.constraints.RgConstraint
       ~RgConstraint.cosine_weight
       ~RgConstraint.get_adaptive_clip_threshold
       ~RgConstraint.get_time_scale
+      ~RgConstraint.guide
+      ~RgConstraint.helical_regions
       ~RgConstraint.initialize
       ~RgConstraint.should_apply_guidance
    

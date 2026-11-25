@@ -22,6 +22,8 @@ starling.inference.constraints.StericClashConstraint
       ~StericClashConstraint.cosine_weight
       ~StericClashConstraint.get_adaptive_clip_threshold
       ~StericClashConstraint.get_time_scale
+      ~StericClashConstraint.guide
+      ~StericClashConstraint.helical_regions
       ~StericClashConstraint.initialize
       ~StericClashConstraint.should_apply_guidance
    

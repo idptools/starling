@@ -25,7 +25,7 @@ from tqdm.auto import tqdm
 from starling import configs
 from starling.data.tokenizer import StarlingTokenizer
 from starling.inference.constraints import ConstraintLogger
-from starling.samplers.sampler_utilities import check_conformation_count
+from starling.samplers.sampler_utilities import MINIMUM_SIGNAL_SCALE, check_conformation_count
 from starling.utilities import MODEL_FLOAT32_MATMUL_PRECISION, float32_matmul_precision
 
 if TYPE_CHECKING:
@@ -109,6 +109,11 @@ class BaseSampler(ABC):
         # set by each subclass
         self.timesteps: list[int] = []
 
+        # while a constraint is guiding sampling, predict_noise() keeps the
+        # clean latents implied by its latest prediction here
+        self._track_clean_estimate: bool = False
+        self._clean_estimate: torch.Tensor | None = None
+
     @property
     def n_steps(self) -> int:
         """Number of denoising steps one call to sample() takes."""
@@ -168,7 +173,94 @@ class BaseSampler(ABC):
         # output lives in a CUDA-graph buffer that the model's next call
         # overwrites without any error, which silently corrupted the earlier
         # predictions PLMS keeps and averages.
-        return predicted_noise.to(dtype=torch.float32, copy=True)
+        predicted_noise = predicted_noise.to(dtype=torch.float32, copy=True)
+
+        if self._track_clean_estimate:
+            self._clean_estimate = self._estimate_clean_latents(latents, predicted_noise, timestep)
+        return predicted_noise
+
+    def _estimate_clean_latents(
+        self, latents: torch.Tensor, predicted_noise: torch.Tensor, timestep: int
+    ) -> torch.Tensor | None:
+        """
+        Estimate the clean latents a noise prediction implies.
+
+        Noisy latents are sqrt(alpha_bar) * clean + sqrt(1 - alpha_bar) * noise
+        (Eq. 4 of Ho et al. (2020), arXiv:2006.11239), so the clean latents
+        follow from the predicted noise. This is the estimate constraints
+        evaluate their loss on.
+
+        Parameters
+        ----------
+        latents : torch.Tensor
+            Noisy latents, shape (batch, 1, 24, 24).
+        predicted_noise : torch.Tensor
+            Noise predicted for them, same shape.
+        timestep : int
+            Timestep (noise level) of the latents.
+
+        Returns
+        -------
+        torch.Tensor or None
+            The estimated clean latents, same shape as latents, or None at
+            timesteps where sqrt(alpha_bar) is below MINIMUM_SIGNAL_SCALE:
+            dividing by it there amplifies errors in the predicted noise more
+            than 100-fold, so the estimate is not usable (only DDPM visits
+            these timesteps, at the very start of sampling).
+        """
+        alpha_bar = self.alphas_cumprod[timestep]
+        if alpha_bar.sqrt() < MINIMUM_SIGNAL_SCALE:
+            return None
+        return (latents - (1.0 - alpha_bar).sqrt() * predicted_noise) / alpha_bar.sqrt()
+
+    def _guide(
+        self,
+        constraint: Constraint,
+        latents: torch.Tensor,
+        step_index: int,
+        logger: ConstraintLogger | None,
+    ) -> torch.Tensor:
+        """
+        Let a constraint guide the latents a denoising step has just produced.
+
+        The constraint is given the clean latents estimated during the step
+        to evaluate its loss on (see Constraint.guide()). Constraint objects
+        that only have the older apply() method are handed the noisy latents
+        themselves, as before.
+
+        Parameters
+        ----------
+        constraint : Constraint
+            The constraint guiding sampling.
+        latents : torch.Tensor
+            Latents the step produced, shape (batch, 1, 24, 24).
+        step_index : int
+            Which step this is; it started from self.timesteps[step_index].
+        logger : ConstraintLogger or None
+            Logger for the constraint's progress bar.
+
+        Returns
+        -------
+        torch.Tensor
+            The guided latents, same shape as latents. They are unchanged if
+            the step had no usable clean estimate (see
+            _estimate_clean_latents()).
+        """
+        timestep = self.timesteps[step_index]
+        if not hasattr(constraint, "guide"):
+            return constraint.apply(latents, timestep, logger=logger)
+
+        if self._clean_estimate is None:
+            return latents
+
+        # How much of a clean latent the produced latents contain: sqrt(alpha_bar)
+        # of the timestep the next step starts from, or all of it after the
+        # final step, which lands on the clean latents themselves
+        signal_scale: torch.Tensor | float = 1.0
+        if step_index + 1 < self.n_steps:
+            signal_scale = self.alphas_cumprod[self.timesteps[step_index + 1]].sqrt()
+
+        return constraint.guide(latents, self._clean_estimate, signal_scale, timestep, logger=logger)
 
     @abstractmethod
     def denoising_step(
@@ -280,7 +372,9 @@ class BaseSampler(ABC):
         max_batch_count : int, optional
             Total number of batches, shown in the progress bar. Default 1.
         constraint : Constraint or None, optional
-            Constraint that guides the latents after every step. Default None.
+            Constraint that guides the latents after every step, using the
+            clean latents estimated during the step (see _guide()). Default
+            None.
 
         Returns
         -------
@@ -312,6 +406,9 @@ class BaseSampler(ABC):
             desc=f"{self.name} steps (batch {batch_count} of {max_batch_count})",
         )
 
+        self._track_clean_estimate = constraint is not None
+        self._clean_estimate = None
+
         history: list[torch.Tensor] = []
         for step_index, timestep in enumerate(self.timesteps):
             latents = self.denoising_step(latents, step_index, context, attention_mask, history)
@@ -320,9 +417,13 @@ class BaseSampler(ABC):
             # timestep the step started from; nothing is left to guide after
             # DDPM's step from timestep 0
             if constraint is not None and timestep != 0:
-                latents = constraint.apply(latents, timestep, logger=guidance_logger)
+                latents = self._guide(constraint, latents, step_index, guidance_logger)
 
             progress_bar.update(1)
+
+        # do not keep the last batch's clean estimate alive between calls
+        self._track_clean_estimate = False
+        self._clean_estimate = None
 
         progress_bar.close()
         if guidance_logger is not None:

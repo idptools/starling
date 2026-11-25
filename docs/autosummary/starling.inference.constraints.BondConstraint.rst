@@ -22,6 +22,8 @@ starling.inference.constraints.BondConstraint
       ~BondConstraint.cosine_weight
       ~BondConstraint.get_adaptive_clip_threshold
       ~BondConstraint.get_time_scale
+      ~BondConstraint.guide
+      ~BondConstraint.helical_regions
       ~BondConstraint.initialize
       ~BondConstraint.should_apply_guidance
    

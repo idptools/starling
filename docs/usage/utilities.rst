@@ -101,6 +101,15 @@ for custom analyses:
 
    dm = helix_dm(20)  # 20-residue ideal helix distance map
 
+:func:`~starling.utilities.helix_coordinates` gives the Cα coordinates that map
+comes from (a right-handed helix along z):
+
+.. code-block:: python
+
+   from starling.utilities import helix_coordinates
+
+   xyz = helix_coordinates(20)  # shape (20, 3), in Angstroms
+
 See Also
 --------
 

@@ -814,7 +814,12 @@ constraint = ReConstraint(target=100)
 ```python
 # residues 10 to 99 (0-based); resid_end is exclusive, like a Python slice
 constraint = HelicityConstraint(resid_start=10, resid_end=100)
+
+# the helix itself is built in the 3D structures, so ask for them
+ensemble = generate(sequence, constraint=constraint, return_structures=True, return_single_ensemble=True)
 ```
+
+STARLING's distance maps cannot hold the local geometry of an α-helix (the VAE was trained on simulations without helices), so this constraint works in two places. In the distance maps, guidance gives the region the length and thickness of a helix. In the 3D structures (`return_structures=True`), the region is rebuilt as an ideal right-handed α-helix and held there during relaxation. Structures built later from the maps alone (`Ensemble.build_ensemble_trajectory()`, `starling2pdb`, `starling2xtc`) have no helix. Regions shorter than four residues are guided but not built in 3D.
 
 #### `BondConstraint` — maintain consecutive residue spacing
 ```python
@@ -852,10 +857,11 @@ The individual constraints accept the following keyword arguments (`MultiConstra
 | `tolerance` | float | 0.0 | Tolerance around the target value (not accepted by `StericClashConstraint`) |
 | `constraint_weight` | float | 1.0 | Overall weight of the constraint's guidance |
 | `schedule` | str or None | `'cosine'` | How guidance strength changes during denoising: `'cosine'`, `'bell_shaped'`, `'linear'`, or `None` for a constant weight |
-| `guidance_start` | float | 0.0 | When to start applying the constraint (0.0 = start of denoising) |
+| `guidance_start` | float | 0.0 (0.5 for `HelicityConstraint`) | When to start applying the constraint (0.0 = start of denoising) |
 | `guidance_end` | float | 1.0 | When to stop applying the constraint (1.0 = end of denoising) |
+| `iterations` | int | 1 (4 for `HelicityConstraint`) | Gradient iterations per guided step; more hold a constraint the model resists more tightly, at proportionally more cost |
 
-Guidance strength does not depend on the batch size: each conformation is guided by the gradient of its own loss, calibrated so that existing settings behave as they did at the default batch size of 100.
+Guidance strength does not depend on the batch size: each conformation is guided by the gradient of its own loss, calibrated so that existing settings behave as they did at the default batch size of 100. At each step the loss is evaluated on the sampler's estimate of the clean (denoised) latents, and a step never goes past the constraint's target, so a large `constraint_weight` or `force_constant` tightens a constraint rather than overshooting it.
 
 **Guidance timing reference:**
 

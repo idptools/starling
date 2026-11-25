@@ -29,6 +29,7 @@ Units are Angstroms, kJ/mol and kJ/mol/Angstrom throughout.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import math
 from numbers import Integral
@@ -43,6 +44,11 @@ from tqdm.auto import tqdm
 from starling import configs
 from starling.minimizer.fire import FIREParameters, ForceFunction, fire_minimize
 from starling.minimizer.forcefield import ENERGY_TERMS, MpipiGG, pairwise_distances
+from starling.minimizer.helix_restraints import (
+    DEFAULT_HELIX_FORCE_CONSTANT,
+    HelixRestraints,
+    helix_excluded_pairs,
+)
 from starling.minimizer.langevin import DEFAULT_TEMPERATURE_K, langevin_thermalize
 from starling.minimizer.parameters import BOND_LENGTH
 from starling.minimizer.restraints import (
@@ -52,6 +58,7 @@ from starling.minimizer.restraints import (
     DEFAULT_TOLERANCE,
     DistanceRestraints,
 )
+from starling.structure.helix import buildable_helical_regions
 
 if TYPE_CHECKING:
     import mdtraj as md
@@ -396,6 +403,90 @@ def _to_diagnostics(chunks: list[dict[str, torch.Tensor]]) -> GeometryDiagnostic
     return GeometryDiagnostics(**values)
 
 
+def _impose_helices_on_reference(
+    reference: np.ndarray | torch.Tensor, helix_restraints: HelixRestraints
+) -> np.ndarray | torch.Tensor:
+    """
+    Write ideal helix distances into the helical regions of the reference maps.
+
+    Parameters
+    ----------
+    reference : np.ndarray or torch.Tensor
+        Reference distance maps in Angstroms, shape (n_frames, n, n).
+    helix_restraints : HelixRestraints
+        The helix restraints, which know the regions.
+
+    Returns
+    -------
+    np.ndarray or torch.Tensor
+        A copy of the maps, of the same type, with each helical region's
+        block replaced by ideal alpha-helix distances.
+    """
+    if isinstance(reference, torch.Tensor):
+        imposed = helix_restraints.impose_on_reference(reference.detach().cpu().numpy())
+        return torch.as_tensor(imposed, dtype=reference.dtype, device=reference.device)
+    return helix_restraints.impose_on_reference(reference)
+
+
+def _with_helix_forces(force_function: ForceFunction, helix_restraints: HelixRestraints) -> ForceFunction:
+    """
+    Add helix restraint forces to a force function.
+
+    Parameters
+    ----------
+    force_function : ForceFunction
+        Function returning the Mpipi-GG and global-shape restraint forces.
+    helix_restraints : HelixRestraints
+        The helix restraints to add.
+
+    Returns
+    -------
+    ForceFunction
+        Function returning the sum of both forces, in kJ/mol/Angstrom.
+    """
+
+    def force_with_helices(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+        return force_function(x, index) + helix_restraints.forces(x)
+
+    return force_with_helices
+
+
+def _energies_with_helices(
+    forcefield: MpipiGG,
+    restraints: DistanceRestraints,
+    helix_restraints: HelixRestraints | None,
+    coordinates: torch.Tensor,
+    frame_index: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+    """
+    Energies of a batch of conformations, with any helix restraints counted as restraint energy.
+
+    Parameters
+    ----------
+    forcefield : MpipiGG
+        The force field.
+    restraints : DistanceRestraints
+        The global-shape restraints.
+    helix_restraints : HelixRestraints or None
+        The helix restraints, if any.
+    coordinates : torch.Tensor
+        Bead positions in Angstroms, shape (batch, n, 3).
+    frame_index : torch.Tensor
+        Restraint reference index for each conformation.
+
+    Returns
+    -------
+    dict of str to torch.Tensor
+        Energy in kJ/mol for each term in ENERGY_TERMS, each of shape (batch,).
+    """
+    energies = forcefield.energy(coordinates, restraints, frame_index)
+    if helix_restraints is not None:
+        helix_energy = helix_restraints.energy(coordinates)
+        energies["restraint"] = energies["restraint"] + helix_energy
+        energies["total"] = energies["total"] + helix_energy
+    return energies
+
+
 # ------------------------------------------------------------------------------
 # Public functions
 # ------------------------------------------------------------------------------
@@ -440,6 +531,8 @@ def relax_conformations(
     temperature_K: float = DEFAULT_TEMPERATURE_K,
     seed: int | None = None,
     compile_forces: bool = False,
+    helical_regions: Sequence[tuple[int, int]] | None = None,
+    helix_force_constant: float = DEFAULT_HELIX_FORCE_CONSTANT,
 ) -> RelaxationResult:
     """
     Relax conformations with Mpipi-GG while holding their global shape.
@@ -459,6 +552,15 @@ def relax_conformations(
     structures whose bonds barely vary; thermalization restores the thermal
     fluctuations a 300 K Mpipi-GG simulation has. Pass
     thermalization_steps=0 to return the minimized structures.
+
+    Regions listed in helical_regions are held as alpha-helices throughout.
+    Mpipi-GG has no helices and would pull one apart, so the non-bonded terms
+    between residues of the same helix are switched off and replaced by
+    harmonic restraints to ideal alpha-helix distances (see
+    starling.minimizer.helix_restraints). These restraints cannot tell a
+    right-handed helix from a left-handed one, so the regions must already be
+    right-handed helices in the input; starling.structure.helix.build_helices
+    makes them so.
 
     Minimization and thermalization use float32 forces, accumulation, and
     state on every device. CUDA FIRE and thermalization share one reusable Triton kernel
@@ -551,6 +653,19 @@ def relax_conformations(
         repeated batches; FIRE remains eager. Compilation failures warn and
         fall back to eager thermalization before consuming random draws.
 
+    helical_regions : sequence of (int, int), optional
+        Regions held as alpha-helices, each as (start, end) residue indices,
+        0-based with end exclusive. Overlapping regions are merged and
+        regions shorter than four residues are ignored with a warning (see
+        starling.structure.helix.buildable_helical_regions). Default None
+        (no helices).
+
+    helix_force_constant : float, optional
+        Stiffness holding each helix residue in place in kJ mol^-1 A^-2,
+        shared out across its restraint partners in the helix. Default is
+        five times the force constant of an Mpipi-GG bond (401.5). Only used
+        with helical_regions.
+
     Returns
     -------
     RelaxationResult
@@ -561,7 +676,8 @@ def relax_conformations(
     ------
     ValueError
         If the coordinates or reference maps do not match the sequence, or
-        contain non-finite values, or a setting is out of range.
+        contain non-finite values, a setting is out of range, or a helical
+        region does not fit the sequence.
     """
     if isinstance(batch_size, bool) or not isinstance(batch_size, Integral) or batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
@@ -572,7 +688,17 @@ def relax_conformations(
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"{name} must be finite and positive, got {value}")
 
-    forcefield = MpipiGG(sequence, ionic_strength=ionic_strength, device=device, dtype=torch.float32)
+    # residues of the same helix do not feel each other's Mpipi-GG non-bonded
+    # terms; the helix restraints set their distances instead
+    regions = buildable_helical_regions(helical_regions or (), len(sequence))
+
+    forcefield = MpipiGG(
+        sequence,
+        ionic_strength=ionic_strength,
+        device=device,
+        dtype=torch.float32,
+        excluded_pairs=helix_excluded_pairs(regions, len(sequence)) if regions else None,
+    )
     n = forcefield.n_residues
 
     xyz = _as_coordinate_array(coordinates, n)
@@ -581,6 +707,14 @@ def relax_conformations(
     ref_array = None if reference_distances is None else _as_reference_array(reference_distances, n_frames, n)
 
     device_t, dtype = forcefield.device, forcefield.dtype
+    helix_restraints: HelixRestraints | None = None
+    if regions:
+        helix_restraints = HelixRestraints(
+            regions, n, force_constant=helix_force_constant, device=device_t, dtype=dtype
+        )
+        if ref_array is not None:
+            # hold each helix to ideal helix distances, not to its region of the map
+            ref_array = _impose_helices_on_reference(ref_array, helix_restraints)
     if not isinstance(compile_forces, bool):
         raise TypeError("compile_forces must be a bool")
     if compile_forces and device_t.type != "cuda":
@@ -633,17 +767,21 @@ def relax_conformations(
         def force_function(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
             return forcefield.evaluate(x, restraints, index).forces
 
-        e_before = forcefield.energy(x0, restraints, batch_index)
+        e_before = _energies_with_helices(forcefield, restraints, helix_restraints, x0, batch_index)
         before_chunks.append(_geometry_diagnostics(x0, reference, sigma, min_separation, clash_fraction))
 
         fire_force_function: ForceFunction = force_function
+        fused_force_used = False
         if fusion_available:
             fused_force = _try_fused_forces(forcefield, restraints, x0, batch_index)
             if fused_force is None:
                 fusion_available = False
             else:
                 fire_force_function = fused_force
+                fused_force_used = True
                 fused_fire_batches += 1
+        if helix_restraints is not None:
+            fire_force_function = _with_helix_forces(fire_force_function, helix_restraints)
         fire = fire_minimize(
             x0,
             fire_force_function,
@@ -654,7 +792,7 @@ def relax_conformations(
 
         thermal_force_function: ForceFunction = fire_force_function
         thermal_coordinates = fire.coordinates
-        if fire_force_function is not force_function and thermalization_steps > 0:
+        if fused_force_used and thermalization_steps > 0:
             fused_batches += 1
         if compilation_available and thermalization_steps > 0:
             try:
@@ -681,7 +819,7 @@ def relax_conformations(
             generator=generator,
         )
 
-        e_after = forcefield.energy(x_final, restraints, batch_index)
+        e_after = _energies_with_helices(forcefield, restraints, helix_restraints, x_final, batch_index)
         after_chunks.append(_geometry_diagnostics(x_final, reference, sigma, min_separation, clash_fraction))
 
         relaxed[start:stop] = x_final.cpu().numpy()
@@ -726,6 +864,8 @@ def relax_conformations(
             "fused_minimization_batches": fused_fire_batches,
             "thermalization_dtype": "float32" if thermalization_steps > 0 else "not_run",
             "minimization_dtype": str(dtype).removeprefix("torch."),
+            "helical_regions": [list(region) for region in regions],
+            "helix_force_constant": float(helix_force_constant),
         },
     )
 

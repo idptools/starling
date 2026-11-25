@@ -22,6 +22,8 @@ starling.inference.constraints.HelicityConstraint
       ~HelicityConstraint.cosine_weight
       ~HelicityConstraint.get_adaptive_clip_threshold
       ~HelicityConstraint.get_time_scale
+      ~HelicityConstraint.guide
+      ~HelicityConstraint.helical_regions
       ~HelicityConstraint.initialize
       ~HelicityConstraint.should_apply_guidance
    

@@ -22,6 +22,8 @@ starling.inference.constraints.DistanceConstraint
       ~DistanceConstraint.cosine_weight
       ~DistanceConstraint.get_adaptive_clip_threshold
       ~DistanceConstraint.get_time_scale
+      ~DistanceConstraint.guide
+      ~DistanceConstraint.helical_regions
       ~DistanceConstraint.initialize
       ~DistanceConstraint.should_apply_guidance
    

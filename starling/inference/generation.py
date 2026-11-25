@@ -23,6 +23,7 @@ from starling.structure.coordinates import (
 )
 from starling.structure.weighted_stress import map_error_weights
 from starling.structure.ensemble import Ensemble
+from starling.structure.helix import build_helices
 from starling.utilities import (
     MODEL_FLOAT32_MATMUL_PRECISION,
     float32_matmul_precision,
@@ -441,6 +442,7 @@ def _relax_coordinates(
     verbose=False,
     compile_forces=False,
     seed=None,
+    helical_regions=(),
 ):
     """
     Relax MDS-reconstructed conformers with Mpipi-GG.
@@ -489,6 +491,12 @@ def _relax_coordinates(
         :func:`_next_relaxation_seed`). None draws from torch's global
         generator. Default None.
 
+    helical_regions : sequence of (int, int)
+        Regions held as alpha-helices during relaxation, as (start, end)
+        residue indices, 0-based with end exclusive (see
+        :func:`starling.minimizer.relax_conformations`). They must already
+        be right-handed helices in ``coordinates``. Default () (no helices).
+
     Returns
     -------
     np.ndarray
@@ -506,6 +514,7 @@ def _relax_coordinates(
         progress_bar=show_progress_bar,
         compile_forces=compile_forces,
         seed=seed,
+        helical_regions=helical_regions,
     )
 
     if verbose:
@@ -573,6 +582,7 @@ def _reconstruct_coordinates(
     verbose,
     compile_forces=False,
     relaxation_seed=None,
+    helical_regions=(),
 ):
     """
     Rebuild 3D structures from distance maps and, unless relax is False, relax them.
@@ -586,6 +596,15 @@ def _reconstruct_coordinates(
     parameters are as for :func:`_relax_coordinates`. With ``verbose``, also
     reports how many conformations SMACOF stopped early rather than at its
     iteration cap. Returns coordinates in nanometres.
+
+    ``helical_regions`` (a sequence of (start, end) residue indices, 0-based
+    with end exclusive; default none) are rebuilt as ideal right-handed
+    alpha-helices straight after SMACOF
+    (:func:`starling.structure.helix.build_helices`) and held as helices
+    during relaxation. The distance maps cannot hold a helix's local
+    geometry, so this is where the helices a HelicityConstraint asks for are
+    made. Without relaxation the helices are still built, but nothing then
+    resolves overlaps between a helix and the rest of the chain.
     """
     initialization, n_iter = _smacof_settings(relax)
     coordinates, stress_history = _mds_coordinates(
@@ -601,6 +620,15 @@ def _reconstruct_coordinates(
     if verbose:
         _report_smacof_cap(stress_history)
 
+    if helical_regions:
+        # build_helices() works on the CPU in float64; relax_conformations()
+        # moves the coordinates back onto its device
+        coordinates = build_helices(coordinates.cpu().numpy(), helical_regions)
+        if verbose:
+            print(f"Built helices into the reconstructed structures at residues {list(helical_regions)}")
+        if not relax:
+            return coordinates / configs.CONVERT_ANGSTROM_TO_NM
+
     if not relax:
         return coordinates.cpu().numpy() / configs.CONVERT_ANGSTROM_TO_NM
 
@@ -615,7 +643,29 @@ def _reconstruct_coordinates(
         verbose,
         compile_forces=compile_forces,
         seed=relaxation_seed,
+        helical_regions=helical_regions,
     )
+
+
+def _helical_regions(constraint):
+    """
+    Regions a constraint asks to be built as helices in 3D structures.
+
+    Parameters
+    ----------
+    constraint : Constraint or None
+        The constraint guiding sampling, if any. Constraint objects that do
+        not derive from starling.inference.constraints.Constraint need not
+        have a helical_regions() method.
+
+    Returns
+    -------
+    list of (int, int)
+        Each region as (start, end) residue indices, 0-based with end
+        exclusive; empty without a constraint that asks for helices.
+    """
+    regions = getattr(constraint, "helical_regions", None)
+    return list(regions()) if regions is not None else []
 
 
 def _generate_error_filtered_conformers(
@@ -786,6 +836,7 @@ def _generate_error_filtered_conformers(
                 verbose,
                 compile_forces=compile_forces,
                 relaxation_seed=_next_relaxation_seed(relaxation_seeds),
+                helical_regions=_helical_regions(constraint),
             )
 
             ssprotein = SSTrajectory(TRJ=create_ca_topology_from_coords(sequence, coordinates)).proteinTrajectoryList[
@@ -934,6 +985,9 @@ def generate_backend(
 
     constraint : Constraint or None, optional
         A starling.inference.constraints.Constraint used to guide sampling.
+        Regions a HelicityConstraint names are also built as ideal
+        right-handed alpha-helices in the 3D structures, if
+        return_structures is True (see :func:`_reconstruct_coordinates`).
         Default is None (no guidance).
 
     encoder_path : str, optional
@@ -1121,6 +1175,7 @@ def generate_backend(
                     verbose,
                     compile_forces=compile_forces,
                     relaxation_seed=_next_relaxation_seed(relaxation_seeds),
+                    helical_regions=_helical_regions(constraint),
                 )
 
                 # make traj as an sstrajectory object and extract out the ssprotein object

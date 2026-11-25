@@ -180,7 +180,9 @@ class MpipiGG:
 
     Directly bonded neighbours are excluded from both non-bonded terms, as in
     Mpipi; without this exclusion the Wang-Frenkel wall (sigma is roughly 5-8
-    A) would fight the 3.81 A bond.
+    A) would fight the 3.81 A bond. Further pairs can be excluded with
+    excluded_pairs, which is how residues held in a helix are stopped from
+    pushing one another apart (see starling.minimizer.helix_restraints).
 
     Attributes
     ----------
@@ -215,6 +217,7 @@ class MpipiGG:
         coulomb_cutoff: float = DEFAULT_COULOMB_CUTOFF,
         device: str | torch.device | None = None,
         dtype: torch.dtype | None = None,
+        excluded_pairs: np.ndarray | None = None,
     ) -> None:
         """
         Build the force field for a sequence.
@@ -248,11 +251,18 @@ class MpipiGG:
             Floating point type. If None (default), float64 is used everywhere
             except MPS, which only supports float32.
 
+        excluded_pairs : np.ndarray, optional
+            Symmetric boolean array of shape (n, n), True for residue pairs
+            that feel neither the Wang-Frenkel nor the Debye-Huckel term
+            (on top of the bonded neighbours, which never do). Default None
+            (no further exclusions).
+
         Raises
         ------
         ValueError
             If the sequence contains a residue Mpipi-GG has no parameters for,
-            or if the dielectric, Debye length or cutoff are not positive.
+            if the dielectric, Debye length or cutoff are not positive, or if
+            excluded_pairs is not a symmetric (n, n) boolean array.
         """
         if dielectric <= 0:
             raise ValueError(f"dielectric must be positive, got {dielectric}")
@@ -272,6 +282,16 @@ class MpipiGG:
 
         self.device: torch.device = utilities.check_device(device)
         self.dtype: torch.dtype = dtype if dtype is not None else default_dtype(self.device)
+
+        n = len(self.sequence)
+        if excluded_pairs is None:
+            excluded_pairs = np.zeros((n, n), dtype=bool)
+        excluded_pairs = np.asarray(excluded_pairs)
+        if excluded_pairs.dtype != bool or excluded_pairs.shape != (n, n):
+            raise ValueError(f"excluded_pairs must be a boolean array of shape ({n}, {n})")
+        if not np.array_equal(excluded_pairs, excluded_pairs.T):
+            raise ValueError("excluded_pairs must be symmetric")
+        self._excluded_pairs: np.ndarray = excluded_pairs
 
         self._build_tensors()
 
@@ -302,7 +322,7 @@ class MpipiGG:
         n = self.n_residues
 
         separation = np.abs(np.subtract.outer(np.arange(n), np.arange(n)))
-        nonbonded = separation >= 2
+        nonbonded = (separation >= 2) & ~self._excluded_pairs
 
         # Wang-Frenkel: mask, sigma, cutoff, epsilon * alpha and the exponents.
         # (R / r)^(2 mu) is (R / sigma)^(2 mu) (sigma / r)^(2 mu), so we store
@@ -310,7 +330,12 @@ class MpipiGG:
         self._wf_mask = torch.as_tensor(nonbonded, device=self.device)
         self._sigma = self._tensor(p.sigma)
         self._wf_cutoff = self._tensor(WANG_FRENKEL_CUTOFF_RATIO * p.sigma)
-        self._eps_alpha = self._tensor(p.epsilon * p.alpha)
+        # Excluded pairs get a well depth of zero as well as being masked: the
+        # fused CUDA kernel (starling.minimizer.fused_forces) applies its own
+        # sequence-separation mask rather than _wf_mask, and a zero well depth
+        # is what switches the pair off there. (Its Debye-Huckel term reads
+        # _qq, which is already zero wherever dh_mask is False.)
+        self._eps_alpha = self._tensor(np.where(self._excluded_pairs, 0.0, p.epsilon * p.alpha))
 
         self._two_mu: float | torch.Tensor
         self._two_nu: float | torch.Tensor

@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import warnings
 from abc import ABC
+from numbers import Integral
 from typing import TYPE_CHECKING, Tuple
 
 import torch
@@ -28,21 +29,68 @@ REFERENCE_BATCH_SIZE = 100
 # keeps a constant weight of 1.0 throughout sampling
 VALID_SCHEDULES = ("cosine", "bell_shaped", "linear", None)
 
+# A conformer whose loss is above the batch-mean loss is pushed harder, by
+# their ratio, up to this factor. Below MIN_MEAN_LOSS_FOR_SCALING the batch
+# mean is too close to zero to divide by, and every conformer is pushed alike.
+MAX_LOSS_SCALE = 2.0
+MIN_MEAN_LOSS_FOR_SCALING = 1e-6
+
+# Largest change one guidance iteration can make to a conformer's latents (L2
+# norm over its 576 latent values, which are of order one each)
+MAX_UPDATE_NORM = 1.0
+UPDATE_NORM_EPSILON = 1e-6
+
+# A guidance iteration never moves further down the gradient than this
+# multiple of the Polyak step, loss / |gradient|^2 (Polyak, B. T. (1987),
+# Introduction to Optimization; Hazan & Kakade (2019), arXiv:1905.00313). For
+# the harmonic losses used here the Polyak step goes half-way to where a
+# linear extrapolation of the constraint's deviation reaches zero, so a step
+# capped at it cannot overshoot the target, however large constraint_weight
+# or force_constant are. Without the cap, stiff constraints overshot: through
+# the VAE decoder a HelicityConstraint ended up further from a helix at
+# constraint_weight=10 than at 1.
+MAX_POLYAK_STEP_FRACTION = 1.0
+
+# Gradient iterations HelicityConstraint runs per guided step. A helix is far
+# from anything the diffusion model was trained on, so the model takes most
+# of a correction back out again at the next step; several iterations per
+# step are needed to get a region as close to a helix as the VAE can express.
+# On an 85-residue sequence with a 20-residue helix, the region's distance
+# RMSD to an ideal helix was 1.9 A with 1 iteration and 1.3 A with 4, against
+# 1.2 A for a true helix passed through the VAE.
+DEFAULT_HELICITY_ITERATIONS = 4
+
+# Fraction of the way through sampling at which HelicityConstraint starts
+# guiding. A helix is local structure, which the model only settles in the
+# second half of sampling: starting half-way gave the same helices as guiding
+# from the start (1.25 against 1.29 A in the test above) for half the cost.
+DEFAULT_HELICITY_GUIDANCE_START = 0.5
+
 
 class Constraint(ABC):
     """
     Base class for constraints that guide sampling towards a target.
 
-    At each guided diffusion step the current latents are decoded into
-    distance maps, the constraint's loss is evaluated for every conformer,
-    and the latents are nudged down the gradient of that loss. Each conformer
-    is moved by the gradient of its own loss, divided by
+    At each guided diffusion step the sampler's estimate of the clean
+    latents (what the current, still noisy, latents would denoise to) is
+    decoded into distance maps, the constraint's loss is evaluated for every
+    conformer, and the estimate is nudged down the gradient of that loss.
+    The nudge is carried into the latents the step produced (see
+    :meth:`guide`). The loss used to be evaluated on the decoded noisy
+    latents themselves, which are not distance maps of anything until the
+    last few steps: early in sampling a 20-residue region decoded to maps
+    60 A (RMSD) from the ones the model was heading for.
+
+    Each conformer is moved by the gradient of its own loss, divided by
     ``REFERENCE_BATCH_SIZE`` (100), so the guidance a conformer receives does
     not depend on how many conformers are sampled alongside it. Before this
     the gradient of the batch-mean loss was used, which made guidance scale
     as 1 / batch_size; dividing by ``REFERENCE_BATCH_SIZE`` keeps existing
     ``constraint_weight`` values (tuned at the default batch size of 100)
-    meaning what they did at that batch size.
+    meaning what they did at that batch size. A step is never longer than
+    the Polyak step (see ``MAX_POLYAK_STEP_FRACTION``), so raising
+    ``constraint_weight`` or ``force_constant`` tightens a constraint
+    without overshooting its target.
     """
 
     def __init__(
@@ -52,6 +100,7 @@ class Constraint(ABC):
         verbose=True,
         guidance_start=0.0,
         guidance_end=1.0,
+        iterations=1,
     ):
         """Initialize base constraint with common parameters.
 
@@ -73,14 +122,22 @@ class Constraint(ABC):
             Normalized timestep to start applying guidance (0.0 = beginning)
         guidance_end : float, default=1.0
             Normalized timestep to stop applying guidance (1.0 = end)
+        iterations : int, default=1
+            Number of gradient iterations per guided step. Each one decodes
+            the corrected clean estimate again and moves it further down the
+            gradient, so the cost of guidance grows in proportion. More
+            iterations hold a constraint the model resists more tightly.
 
         Raises
         ------
         ValueError
-            If ``schedule`` is not one of the accepted values.
+            If ``schedule`` is not one of the accepted values, or
+            ``iterations`` is not a positive integer.
         """
         if schedule not in VALID_SCHEDULES:
             raise ValueError(f"schedule must be one of {VALID_SCHEDULES}; got {schedule!r}")
+        if isinstance(iterations, bool) or not isinstance(iterations, Integral) or iterations < 1:
+            raise ValueError(f"iterations must be a positive integer; got {iterations!r}")
 
         # These will be set by the sampler
         self.encoder_model: VAE | None = None
@@ -95,6 +152,20 @@ class Constraint(ABC):
 
         self.guidance_start = guidance_start
         self.guidance_end = guidance_end
+        self.iterations = int(iterations)
+
+    def helical_regions(self) -> list[tuple[int, int]]:
+        """
+        Regions this constraint asks to be built as helices in 3D structures.
+
+        Returns
+        -------
+        list of (int, int)
+            Each region as (start, end) residue indices, 0-based with end
+            exclusive. Empty for every constraint except HelicityConstraint
+            (and a MultiConstraint that holds one).
+        """
+        return []
 
     def _setup_constraint(self):
         """Set up constraint-specific resources."""
@@ -234,8 +305,80 @@ class Constraint(ABC):
         return self.compute_loss(distance_maps)
 
     def apply(self, latents: torch.Tensor, timestep: int, logger=None) -> torch.Tensor:
-        """Apply the constraint to the given latents."""
+        """
+        Apply the constraint to latents that are themselves (close to) clean.
 
+        This evaluates the loss on the decoded ``latents`` and moves them
+        down its gradient; it is :meth:`guide` with the latents as their own
+        clean estimate. Samplers call :meth:`guide` instead, because the
+        latents they hold during sampling are noisy.
+
+        Parameters
+        ----------
+        latents : torch.Tensor
+            Latents in the diffusion model's scaled space, shape
+            (batch, 1, 24, 24).
+        timestep : int
+            Current diffusion timestep, which sets the guidance window and
+            the time-dependent weight.
+        logger : ConstraintLogger or None, optional
+            Logger to report this step's loss and update to. Default None.
+
+        Returns
+        -------
+        torch.Tensor
+            The guided latents, same shape as latents.
+        """
+        return self.guide(latents, latents, 1.0, timestep, logger=logger)
+
+    def guide(
+        self,
+        latents: torch.Tensor,
+        clean_estimate: torch.Tensor,
+        signal_scale: torch.Tensor | float,
+        timestep: int,
+        logger=None,
+    ) -> torch.Tensor:
+        """
+        Guide the latents a denoising step produced towards the constraint.
+
+        The loss is evaluated on the decoded clean estimate, which is
+        corrected by ``self.iterations`` gradient iterations (see
+        :meth:`_guidance_update`). A noisy latent is
+        signal_scale * (clean latent) + noise, so a correction c to the clean
+        estimate is carried into the latents as signal_scale * c, leaving the
+        noise as the sampler had it. This is how diffusion posterior sampling
+        carries its correction (Chung et al. (2023), ICLR, arXiv:2209.14687,
+        Algorithm 1), except that the gradient is taken with respect to the
+        clean estimate rather than back through the diffusion model.
+
+        Parameters
+        ----------
+        latents : torch.Tensor
+            Latents the step produced, in the diffusion model's scaled space,
+            shape (batch, 1, 24, 24).
+        clean_estimate : torch.Tensor
+            The sampler's estimate of the clean latents, same shape and space.
+        signal_scale : torch.Tensor or float
+            sqrt(alpha_bar) of the noise level ``latents`` are at: how much of
+            a clean latent they contain (1.0 for fully denoised latents).
+        timestep : int
+            Timestep the denoising step started from, which sets the guidance
+            window and the time-dependent weight.
+        logger : ConstraintLogger or None, optional
+            Logger to report this step's loss and update to. Default None.
+
+        Returns
+        -------
+        torch.Tensor
+            The guided latents, same shape as latents. They are returned
+            unchanged outside the constraint's guidance window.
+
+        Raises
+        ------
+        RuntimeError
+            If the constraint has not been initialized by a sampler.
+        """
         n_steps = self._require_n_steps()
         if self.encoder_model is None or self.latent_space_scaling_factor is None:
             raise RuntimeError("Constraint must be initialized by a sampler first")
@@ -245,41 +388,16 @@ class Constraint(ABC):
             return latents
 
         with torch.inference_mode(False):
-            per_batch_loss, base_grad = self._per_conformer_loss_and_gradient(latents, timestep, n_steps)
-
             # Get time-dependent scaling
             time_scale = self.get_time_scale(timestep)
 
-            # Calculate per-sample loss scaling
-            mean_loss = per_batch_loss.mean()
-            if mean_loss > 1e-6:
-                loss_scale = per_batch_loss / mean_loss
-            else:
-                # When mean loss is very small, use a uniform scale
-                loss_scale = torch.ones_like(per_batch_loss)
-            # loss_scale = per_batch_loss / per_batch_loss.mean()
-
-            # Prevent extreme scaling
-            max_scale_factor = 2.0
-            loss_scale = torch.clamp(loss_scale, max=max_scale_factor)
-
-            # Reshape loss_scale to match the shape of the latents
-            loss_scale = rearrange(loss_scale, "b -> b 1 1 1")
-
-            # Now apply meaningful scaling
-            update = -self.constraint_weight * time_scale * loss_scale * base_grad
-
-            # Per-sample gradient norms
-            grad_flat = rearrange(update, "b c h w -> b (c h w)")
-            grad_norms = grad_flat.norm(dim=1, keepdim=True)
-
-            # Compute per-sample clipping factors
-            max_allowed_grad_norm = 1.0
-            clip_factors = (max_allowed_grad_norm / (grad_norms + 1e-6)).clamp(max=1.0)
-            clip_factors = rearrange(clip_factors, "b 1 -> b 1 1 1")
-
-            # Apply clipping
-            update = update * clip_factors
+            correction = torch.zeros_like(clean_estimate)
+            for _ in range(self._iterations_at(timestep, n_steps)):
+                per_batch_loss, base_grad = self._per_conformer_loss_and_gradient(
+                    clean_estimate + correction, timestep, n_steps
+                )
+                update, loss_scale = self._guidance_update(per_batch_loss, base_grad, time_scale)
+                correction = correction + update
 
             # Log if logger is provided
             if logger is not None and self.verbose:
@@ -287,17 +405,103 @@ class Constraint(ABC):
                     timestep,
                     self.__class__.__name__,
                     {
-                        "loss": mean_loss.item(),
-                        "grad_norm": update.norm().item(),
-                        # "update_norm": update_norm,
+                        # loss before the last iteration's update, and the size
+                        # of the whole step's correction to the clean estimate
+                        "loss": per_batch_loss.mean().item(),
+                        "grad_norm": correction.norm().item(),
                         "time_scale": time_scale,
                         "min_loss_scale": loss_scale.min().item(),
                         "max_loss_scale": loss_scale.max().item(),
-                        # "clipped": update_norm > 1.0,
                     },
                 )
 
-            return latents + update.detach()
+            return latents + signal_scale * correction.detach()
+
+    def _iterations_at(self, timestep: int, total_steps: int) -> int:
+        """
+        Number of gradient iterations to run at a guided step.
+
+        Parameters
+        ----------
+        timestep : int
+            Current diffusion timestep.
+        total_steps : int
+            Total number of diffusion steps.
+
+        Returns
+        -------
+        int
+            ``self.iterations``; MultiConstraint overrides this.
+        """
+        return self.iterations
+
+    def _guidance_update(
+        self, per_batch_loss: torch.Tensor, base_grad: torch.Tensor, time_scale: float
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Turn every conformer's loss and gradient into one guidance iteration's update.
+
+        Each conformer moves down its gradient by
+        constraint_weight * time_scale * loss_scale, where loss_scale pushes
+        conformers with an above-average loss harder (up to
+        ``MAX_LOSS_SCALE``). Two limits then keep the step stable: it is no
+        longer than ``MAX_POLYAK_STEP_FRACTION`` Polyak steps, so it cannot
+        overshoot the constraint's target, and no longer than
+        ``MAX_UPDATE_NORM`` in latent space.
+
+        Parameters
+        ----------
+        per_batch_loss : torch.Tensor
+            Each conformer's loss, shape (batch,).
+        base_grad : torch.Tensor
+            Gradient of each conformer's loss with respect to its latents,
+            divided by ``REFERENCE_BATCH_SIZE``, shape (batch, 1, 24, 24).
+        time_scale : float
+            Time-dependent guidance weight for this step.
+
+        Returns
+        -------
+        tuple[torch.Tensor, torch.Tensor]
+            The update to add to the latents, same shape as base_grad, and
+            the per-conformer loss scale, shape (batch, 1, 1, 1).
+        """
+        # Calculate per-sample loss scaling
+        mean_loss = per_batch_loss.mean()
+        if mean_loss > MIN_MEAN_LOSS_FOR_SCALING:
+            loss_scale = per_batch_loss / mean_loss
+        else:
+            # When mean loss is very small, use a uniform scale
+            loss_scale = torch.ones_like(per_batch_loss)
+
+        # Prevent extreme scaling
+        loss_scale = torch.clamp(loss_scale, max=MAX_LOSS_SCALE)
+
+        # how far each conformer moves down its (scaled) gradient
+        step_size = self.constraint_weight * time_scale * loss_scale
+
+        # Never step past the Polyak step. The true gradient is
+        # REFERENCE_BATCH_SIZE * base_grad, so in units of base_grad the Polyak
+        # step loss / |gradient|^2 is loss / (REFERENCE_BATCH_SIZE * |base_grad|^2).
+        # A conformer with no gradient does not move, whatever its step size.
+        squared_grad_norm = rearrange(base_grad, "b c h w -> b (c h w)").pow(2).sum(dim=1)
+        polyak_step_size = per_batch_loss / (REFERENCE_BATCH_SIZE * squared_grad_norm)
+        max_step_size = MAX_POLYAK_STEP_FRACTION * polyak_step_size
+        step_size = torch.where(squared_grad_norm > 0, torch.minimum(step_size, max_step_size), step_size)
+
+        # Reshape to match the shape of the latents
+        loss_scale = rearrange(loss_scale, "b -> b 1 1 1")
+        update = -rearrange(step_size, "b -> b 1 1 1") * base_grad
+
+        # Per-sample gradient norms
+        grad_flat = rearrange(update, "b c h w -> b (c h w)")
+        grad_norms = grad_flat.norm(dim=1, keepdim=True)
+
+        # Compute per-sample clipping factors
+        clip_factors = (MAX_UPDATE_NORM / (grad_norms + UPDATE_NORM_EPSILON)).clamp(max=1.0)
+        clip_factors = rearrange(clip_factors, "b 1 -> b 1 1 1")
+
+        # Apply clipping
+        return update * clip_factors, loss_scale
 
     @deterministic_cudnn()
     def _per_conformer_loss_and_gradient(
@@ -481,7 +685,44 @@ class StericClashConstraint(Constraint):
 
 
 class HelicityConstraint(Constraint):
-    def __init__(self, resid_start, resid_end, tolerance=0.0, force_constant=2.0, **kwargs):
+    """
+    Bias a region of the sequence towards an alpha-helix.
+
+    The constraint works in two places, because STARLING's distance maps
+    cannot hold the local geometry of a helix. The VAE that decodes them was
+    trained on Mpipi-GG simulations, which have no helices, and a true helix
+    passed through it comes back with residues i and i+3 about 7.4 A apart
+    rather than 5.05 A.
+
+    1. During sampling, guidance pulls every pair of residues in the region
+       towards its distance in an ideal alpha-helix
+       (:func:`starling.utilities.helix_dm`). This gives the region the
+       length and thickness of a helix in the distance maps, and lets the
+       rest of the chain arrange itself around a helix-sized segment, but
+       distances between residues fewer than about five apart stay longer
+       than a helix's (i to i+3 reaches about 7.3 A).
+    2. When 3D structures are made (``generate(return_structures=True)``),
+       the region is rebuilt as an ideal right-handed alpha-helix
+       (:func:`starling.structure.helix.build_helices`) and held there
+       during relaxation (``helical_regions`` of
+       :func:`starling.minimizer.relax_conformations`). The structures
+       therefore have real helices; the distance maps are left as sampled.
+
+    Structures built later from the distance maps alone
+    (``Ensemble.build_ensemble_trajectory()``, or ``starling2pdb``) do not
+    know about the constraint and have no helix.
+    """
+
+    def __init__(
+        self,
+        resid_start,
+        resid_end,
+        tolerance=0.0,
+        force_constant=2.0,
+        iterations=DEFAULT_HELICITY_ITERATIONS,
+        guidance_start=DEFAULT_HELICITY_GUIDANCE_START,
+        **kwargs,
+    ):
         """Create constraint pushing a region towards ideal helical distances.
 
         Parameters
@@ -494,16 +735,27 @@ class HelicityConstraint(Constraint):
             is ``resid_start`` to ``resid_end - 1`` inclusive, like a Python
             slice). The region must lie within the sequence and contain at
             least two residues; this is checked when the sampler initializes
-            the constraint.
+            the constraint. Regions of fewer than four residues (less than
+            one turn) are guided but not built as helices in 3D structures.
         tolerance : float, default=0.0
             Allowed deviation (Angstroms) from the helical distance before a
             penalty applies.
         force_constant : float, default=2.0
             Force constant for the harmonic potential.
+        iterations : int, default=DEFAULT_HELICITY_ITERATIONS
+            Number of gradient iterations per guided step (see
+            :class:`Constraint`). A helix needs more than the single
+            iteration other constraints use, because the diffusion model
+            works against it.
+        guidance_start : float, default=DEFAULT_HELICITY_GUIDANCE_START
+            Normalized timestep to start applying guidance (0.0 = beginning).
+            Unlike other constraints this defaults to half-way through
+            sampling, which is when the model settles local structure;
+            starting earlier costs more and gives the same helices.
         **kwargs
             Additional parameters passed to parent Constraint class
         """
-        super().__init__(**kwargs)
+        super().__init__(iterations=iterations, guidance_start=guidance_start, **kwargs)
 
         self.resid_start = resid_start
         self.resid_end = resid_end
@@ -514,6 +766,17 @@ class HelicityConstraint(Constraint):
         self.helix_ref = None
         self.mask = None
         self.weights = None
+
+    def helical_regions(self) -> list[tuple[int, int]]:
+        """
+        The region this constraint asks to be built as a helix in 3D structures.
+
+        Returns
+        -------
+        list of (int, int)
+            ``[(resid_start, resid_end)]``, 0-based with the end exclusive.
+        """
+        return [(self.resid_start, self.resid_end)]
 
     def _setup_constraint(self):
         """Check the helical region fits the sequence, then set up device-specific tensors."""
@@ -540,11 +803,32 @@ class HelicityConstraint(Constraint):
             diagonal=1,
         )
 
-        # Create weights
+        # Weight every pair by the inverse of its helical distance, so the many
+        # short distances that define a helix count for as much as the few
+        # long ones, whose deviations in Angstroms are larger
         self.weights = 1.0 / (self.helix_ref + 1e-2)
 
     def compute_loss(self, distance_maps: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        if self.helix_ref is None or self.mask is None:
+        """
+        Compute the helicity loss for uncropped distance maps.
+
+        The loss is a harmonic penalty on each pair's deviation from its
+        ideal alpha-helix distance, averaged over every pair of residues in
+        the region with each pair weighted by the inverse of its helical
+        distance (``self.weights``).
+
+        Parameters
+        ----------
+        distance_maps : torch.Tensor
+            Distance maps in Angstroms, shape (batch, 1, 384, 384).
+
+        Returns
+        -------
+        Tuple[torch.Tensor, torch.Tensor]
+            Per-batch loss and mean loss, in Angstroms squared times the
+            force constant.
+        """
+        if self.helix_ref is None or self.mask is None or self.weights is None:
             raise RuntimeError("HelicityConstraint must be initialized first")
         # Calculate deviation from reference helix
         deviation = torch.abs(distance_maps - self.helix_ref)
@@ -552,9 +836,11 @@ class HelicityConstraint(Constraint):
         # Apply flat-bottom potential: only penalize deviations beyond tolerance
         excess = torch.nn.functional.relu(deviation - self.tolerance)
 
-        # Calculate harmonic potential for the excess deviation
-        region_loss = 0.5 * self.force_constant * (excess**2) * self.mask
-        normalization_factor = self.mask.sum()
+        # Calculate harmonic potential for the excess deviation, as a weighted
+        # mean over the pairs in the region
+        pair_weights = self.weights * self.mask
+        region_loss = 0.5 * self.force_constant * (excess**2) * pair_weights
+        normalization_factor = pair_weights.sum()
         per_batch_loss = reduce(region_loss, "b c h w -> b", "sum") / normalization_factor
 
         # Return per-batch and mean loss
@@ -726,6 +1012,10 @@ class MultiConstraint(Constraint):
         schedule and verbosity come from this MultiConstraint; the
         sub-constraints' own ``schedule`` and ``verbose`` settings are
         ignored (with a warning if any schedule differs from this one's).
+        At each step the combined loss gets as many gradient iterations as
+        the sub-constraint that asks for the most (``iterations``) among
+        those whose guidance window the step is in, so a HelicityConstraint
+        in a list is guided as hard as it is on its own.
 
         Parameters
         ----------
@@ -737,7 +1027,11 @@ class MultiConstraint(Constraint):
         verbose : bool
             Whether to print debug info
         """
-        super().__init__(schedule=schedule, verbose=verbose)
+        super().__init__(
+            schedule=schedule,
+            verbose=verbose,
+            iterations=max((constraint.iterations for constraint in constraints), default=1),
+        )
 
         ignored_schedules = [type(constraint).__name__ for constraint in constraints if constraint.schedule != schedule]
         if ignored_schedules:
@@ -752,6 +1046,18 @@ class MultiConstraint(Constraint):
 
         self.guidance_starts = [constraint.guidance_start for constraint in constraints]
         self.guidance_ends = [constraint.guidance_end for constraint in constraints]
+
+    def helical_regions(self) -> list[tuple[int, int]]:
+        """
+        Regions the combined constraints ask to be built as helices in 3D structures.
+
+        Returns
+        -------
+        list of (int, int)
+            Every sub-constraint's helical regions, as (start, end) residue
+            indices, 0-based with end exclusive.
+        """
+        return [region for constraint in self.constraints for region in constraint.helical_regions()]
 
     def initialize(self, encoder_model, latent_space_scaling_factor, n_steps, sequence_length):
         """Initialize all constraints with the model parameters."""
@@ -783,6 +1089,31 @@ class MultiConstraint(Constraint):
             total_loss += weighted_loss
 
         return total_per_batch_loss, total_loss
+
+    def _iterations_at(self, timestep: int, total_steps: int) -> int:
+        """
+        Number of gradient iterations to run at a guided step.
+
+        Parameters
+        ----------
+        timestep : int
+            Current diffusion timestep.
+        total_steps : int
+            Total number of diffusion steps.
+
+        Returns
+        -------
+        int
+            The most iterations any sub-constraint asks for among those
+            whose guidance window contains this timestep, or 1 if none does
+            (the combined loss is then zero and nothing moves).
+        """
+        active_iterations = [
+            constraint.iterations
+            for constraint in self.constraints
+            if constraint.should_apply_guidance(timestep, total_steps)
+        ]
+        return max(active_iterations, default=1)
 
     def _loss_for_guidance(
         self, distance_maps: torch.Tensor, timestep: int, total_steps: int
