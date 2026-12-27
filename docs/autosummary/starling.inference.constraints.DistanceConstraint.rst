@@ -25,6 +25,8 @@ starling.inference.constraints.DistanceConstraint
       ~DistanceConstraint.guide
       ~DistanceConstraint.helical_regions
       ~DistanceConstraint.initialize
+      ~DistanceConstraint.required_sequence
+      ~DistanceConstraint.rigid_groups
       ~DistanceConstraint.should_apply_guidance
    
    

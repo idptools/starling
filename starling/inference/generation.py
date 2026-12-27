@@ -1,6 +1,8 @@
 import gc
 import os
 import time
+import warnings
+from collections.abc import Sequence
 from datetime import datetime
 
 import numpy as np
@@ -10,6 +12,7 @@ from tqdm.auto import tqdm
 
 from starling import configs
 from starling.data.tokenizer import StarlingTokenizer
+from starling.inference.constraints import describe_conformer_groups, split_conformers_by_constraint
 from starling.inference.model_loading import ModelManager, weights_references
 from starling.minimizer import relax_conformations
 from starling.samplers import SAMPLERS
@@ -24,6 +27,7 @@ from starling.structure.coordinates import (
 from starling.structure.weighted_stress import map_error_weights
 from starling.structure.ensemble import Ensemble
 from starling.structure.helix import build_helices
+from starling.structure.rigid_groups import RigidGroup, build_rigid_groups, impose_on_maps, move_out_of_rigid_groups
 from starling.utilities import (
     MODEL_FLOAT32_MATMUL_PRECISION,
     float32_matmul_precision,
@@ -443,6 +447,7 @@ def _relax_coordinates(
     compile_forces=False,
     seed=None,
     helical_regions=(),
+    rigid_groups=(),
 ):
     """
     Relax MDS-reconstructed conformers with Mpipi-GG.
@@ -497,6 +502,11 @@ def _relax_coordinates(
         :func:`starling.minimizer.relax_conformations`). They must already
         be right-handed helices in ``coordinates``. Default () (no helices).
 
+    rigid_groups : sequence of RigidGroup
+        Folded domains held rigid during relaxation (see
+        :func:`starling.minimizer.relax_conformations`). They must already
+        be in place in ``coordinates``. Default () (no folded domains).
+
     Returns
     -------
     np.ndarray
@@ -515,12 +525,23 @@ def _relax_coordinates(
         compile_forces=compile_forces,
         seed=seed,
         helical_regions=helical_regions,
+        rigid_groups=rigid_groups,
     )
 
     if verbose:
         print(result.summary())
 
     return result.coordinates / configs.CONVERT_ANGSTROM_TO_NM
+
+
+# How much more a pair of residues in the same rigid group counts than a
+# long-range pair when distance maps are turned into coordinates. A group's
+# distances are known exactly, while the rest of a map is a prediction, so
+# SMACOF should fit the group and put any disagreement elsewhere. With
+# ubiquitin (PDB 1UBQ) between two disordered tails the reconstructed domain
+# was 2.8 A (C-alpha RMSD) from the crystal structure at equal weight, 0.7 A
+# at 10x and 0.1 A at 100x.
+RIGID_GROUP_STRESS_WEIGHT_FACTOR = 100.0
 
 
 def _smacof_settings(relax):
@@ -583,6 +604,7 @@ def _reconstruct_coordinates(
     compile_forces=False,
     relaxation_seed=None,
     helical_regions=(),
+    rigid_groups=(),
 ):
     """
     Rebuild 3D structures from distance maps and, unless relax is False, relax them.
@@ -605,32 +627,69 @@ def _reconstruct_coordinates(
     geometry, so this is where the helices a HelicityConstraint asks for are
     made. Without relaxation the helices are still built, but nothing then
     resolves overlaps between a helix and the rest of the chain.
+
+    ``rigid_groups`` (a sequence of
+    :class:`starling.structure.rigid_groups.RigidGroup`; default none) are
+    the folded domains a StructureConstraint asks for. Their exact
+    distances are written into the maps before SMACOF, which fits them
+    ``RIGID_GROUP_STRESS_WEIGHT_FACTOR`` times harder than the rest; the
+    known coordinates are then superimposed on each group, disordered
+    residues that landed inside a group are moved out of it, and the groups
+    are held rigid during relaxation. Without relaxation the groups are
+    still built, but the bonds joining them to the disordered residues are
+    left as SMACOF made them, which can be several Angstroms too long.
     """
     initialization, n_iter = _smacof_settings(relax)
+    weights = map_error_weights(distance_maps.shape[-1], device=device)
+    if rigid_groups:
+        distance_maps = _impose_rigid_groups(distance_maps, rigid_groups)
+        long_range_weight = weights[0, -1].item()
+        for group in rigid_groups:
+            indices = torch.tensor(group.indices, device=weights.device)
+            weights[indices[:, None], indices[None, :]] = RIGID_GROUP_STRESS_WEIGHT_FACTOR * long_range_weight
+        weights.fill_diagonal_(0)
+
     coordinates, stress_history = _mds_coordinates(
         distance_maps,
         batch_size=batch_size,
         n_iter=n_iter,
         device=device,
         progress_bar=show_progress_bar,
-        weights=map_error_weights(distance_maps.shape[-1], device=device),
+        weights=weights,
         initialization=initialization,
     )
 
     if verbose:
         _report_smacof_cap(stress_history)
 
+    if rigid_groups or helical_regions:
+        # the builders work on the CPU in float64; relax_conformations() moves
+        # the coordinates back onto its device
+        coordinates = coordinates.cpu().numpy()
+    if rigid_groups:
+        coordinates = build_rigid_groups(coordinates, rigid_groups)
+        if relax:
+            coordinates = move_out_of_rigid_groups(coordinates, rigid_groups)
+        else:
+            warnings.warn(
+                "Structures with folded domains are being returned without relaxation (relax=False): the bonds "
+                "joining each domain to its disordered neighbours are as the reconstruction left them and can be "
+                "several Angstroms too long.",
+                stacklevel=2,
+            )
+        if verbose:
+            print(f"Built {len(rigid_groups)} folded domain(s) into the reconstructed structures")
     if helical_regions:
-        # build_helices() works on the CPU in float64; relax_conformations()
-        # moves the coordinates back onto its device
-        coordinates = build_helices(coordinates.cpu().numpy(), helical_regions)
+        # a folded domain already fixes which way round a conformation is, so
+        # it cannot also be mirrored to make its helices right-handed
+        coordinates = build_helices(coordinates, helical_regions, mirror=not rigid_groups)
         if verbose:
             print(f"Built helices into the reconstructed structures at residues {list(helical_regions)}")
-        if not relax:
-            return coordinates / configs.CONVERT_ANGSTROM_TO_NM
 
     if not relax:
-        return coordinates.cpu().numpy() / configs.CONVERT_ANGSTROM_TO_NM
+        if isinstance(coordinates, torch.Tensor):
+            coordinates = coordinates.cpu().numpy()
+        return coordinates / configs.CONVERT_ANGSTROM_TO_NM
 
     return _relax_coordinates(
         sequence,
@@ -644,7 +703,81 @@ def _reconstruct_coordinates(
         compile_forces=compile_forces,
         seed=relaxation_seed,
         helical_regions=helical_regions,
+        rigid_groups=rigid_groups,
     )
+
+
+def _impose_rigid_groups(
+    distance_maps: np.ndarray | torch.Tensor, rigid_groups: Sequence[RigidGroup]
+) -> np.ndarray | torch.Tensor:
+    """
+    Write every rigid group's exact distances into a set of distance maps.
+
+    Parameters
+    ----------
+    distance_maps : np.ndarray or torch.Tensor
+        Distance maps in Angstroms, shape (n_conformers, L, L).
+    rigid_groups : sequence of RigidGroup
+        The rigid groups.
+
+    Returns
+    -------
+    np.ndarray or torch.Tensor
+        A copy of the maps, of the same type and on the same device, in
+        which the distances between residues of the same group are those of
+        the group's known coordinates.
+    """
+    if isinstance(distance_maps, torch.Tensor):
+        imposed = impose_on_maps(distance_maps.detach().cpu().numpy(), rigid_groups)
+        return torch.as_tensor(imposed, dtype=distance_maps.dtype, device=distance_maps.device)
+    return impose_on_maps(distance_maps, rigid_groups)
+
+
+def _rigid_groups(constraint: object) -> list[RigidGroup]:
+    """
+    Folded domains a constraint asks to be put into 3D structures.
+
+    Parameters
+    ----------
+    constraint : Constraint or None
+        The constraint guiding sampling, if any. Constraint objects that do
+        not derive from starling.inference.constraints.Constraint need not
+        have a rigid_groups() method.
+
+    Returns
+    -------
+    list of RigidGroup
+        The rigid groups; empty without a constraint that asks for any.
+    """
+    groups = getattr(constraint, "rigid_groups", None)
+    return list(groups()) if callable(groups) else []
+
+
+def _check_constraint_sequence(constraint: object, sequence: str) -> None:
+    """
+    Check that a constraint made for one particular sequence is being used with it.
+
+    Parameters
+    ----------
+    constraint : Constraint or None
+        The constraint guiding sampling, if any.
+    sequence : str
+        The sequence about to be generated.
+
+    Raises
+    ------
+    ValueError
+        If the constraint needs a particular sequence (a StructureConstraint
+        does: its folded domains belong to particular residues) and
+        ``sequence`` is a different one.
+    """
+    required_sequence = getattr(constraint, "required_sequence", None)
+    required = required_sequence() if callable(required_sequence) else None
+    if required is not None and required != sequence:
+        raise ValueError(
+            "The constraint was made for a different sequence from the one being generated. A StructureConstraint "
+            "can only be used with its own sequence: pass constraint.sequence to generate()."
+        )
 
 
 def _helical_regions(constraint):
@@ -837,6 +970,7 @@ def _generate_error_filtered_conformers(
                 compile_forces=compile_forces,
                 relaxation_seed=_next_relaxation_seed(relaxation_seeds),
                 helical_regions=_helical_regions(constraint),
+                rigid_groups=_rigid_groups(constraint),
             )
 
             ssprotein = SSTrajectory(TRJ=create_ca_topology_from_coords(sequence, coordinates)).proteinTrajectoryList[
@@ -878,6 +1012,154 @@ def _generate_error_filtered_conformers(
         final_coords = None
 
     return final_maps, final_coords, n_discarded
+
+
+def _generate_conformers(
+    sampler,
+    sequence,
+    conformations,
+    batch_size,
+    show_per_step_progress_bar,
+    constraint,
+    return_structures,
+    device,
+    show_progress_bar,
+    verbose,
+    remove_errors,
+    max_error_filter_rounds,
+    relax,
+    ionic_strength,
+    compile_forces,
+    relaxation_seeds,
+):
+    """
+    Generate the distance maps, and the 3D structures if asked for, of conformers that share one constraint.
+
+    This is what :func:`generate_backend` does for a sequence: it is called
+    once for the whole ensemble, or once for each group of conformers when a
+    constraint is applied to only some of them (see
+    :func:`starling.inference.constraints.split_conformers_by_constraint`).
+
+    Parameters
+    ----------
+    sampler : object
+        An initialized sampler (any ``starling.samplers.BaseSampler``).
+
+    sequence : str
+        The amino acid sequence being generated.
+
+    conformations : int
+        Number of conformers to generate.
+
+    batch_size : int
+        Number of conformations sampled per batch.
+
+    show_per_step_progress_bar : bool
+        Whether the sampler should show its per-step progress bar.
+
+    constraint : Constraint or None
+        The constraint every one of these conformers is generated with, or
+        None for no constraint.
+
+    return_structures : bool
+        Whether to build 3D structures.
+
+    device : torch.device or str
+        Device used for the 3D reconstruction.
+
+    show_progress_bar : bool
+        Whether to show the reconstruction progress bar.
+
+    verbose : bool
+        Whether to report progress.
+
+    remove_errors : bool
+        If True, conformers that fail the error checks are discarded and
+        replaced (see :func:`_generate_error_filtered_conformers`).
+
+    max_error_filter_rounds : int
+        Most sample-and-filter rounds to try when remove_errors is True.
+
+    relax : str or bool
+        "standard", "fast" or False; see :func:`generate_backend`.
+
+    ionic_strength : float
+        Ionic strength in mM used for the relaxation.
+
+    compile_forces : bool
+        Whether to fuse the CUDA thermalization forces; see :func:`_relax_coordinates`.
+
+    relaxation_seeds : numpy.random.SeedSequence
+        Where each relaxation's seed comes from (see :func:`_next_relaxation_seed`).
+
+    Returns
+    -------
+    tuple
+        [0] numpy.ndarray: the distance maps in Angstroms, shape (conformations, L, L).
+        [1] numpy.ndarray or None: C-alpha coordinates in nanometres, shape
+            (conformations, L, 3), or None if return_structures is False.
+        [2] int: how many conformers were discarded by error filtering (0 without it).
+        [3] float: seconds spent sampling. With remove_errors, sampling,
+            reconstruction and screening are interleaved, so this is all of them.
+        [4] float: seconds spent building structures (0.0 with remove_errors).
+    """
+    start_time_prediction = time.time()
+
+    if remove_errors:
+        # sample, screen and top-up until we have the requested number of
+        # physically plausible conformers
+        distance_maps, coordinates, n_discarded = _generate_error_filtered_conformers(
+            sampler,
+            sequence,
+            conformations,
+            batch_size,
+            show_per_step_progress_bar,
+            constraint,
+            return_structures,
+            device,
+            show_progress_bar,
+            verbose=verbose,
+            max_rounds=max_error_filter_rounds,
+            relax=relax,
+            ionic_strength=ionic_strength,
+            compile_forces=compile_forces,
+            relaxation_seeds=relaxation_seeds,
+        )
+        return distance_maps, coordinates, n_discarded, time.time() - start_time_prediction, 0.0
+
+    sym_distance_maps = _sample_distance_maps(
+        sampler,
+        sequence,
+        conformations,
+        batch_size,
+        show_per_step_progress_bar,
+        constraint,
+    )
+    elapsed_time_prediction = time.time() - start_time_prediction
+
+    # do ensemble reconstruction if requested
+    start_time_structure_generation = time.time()
+    coordinates = None
+    if return_structures:
+        coordinates = _reconstruct_coordinates(
+            sequence,
+            sym_distance_maps,
+            ionic_strength,
+            device,
+            batch_size,
+            show_progress_bar,
+            relax,
+            verbose,
+            compile_forces=compile_forces,
+            relaxation_seed=_next_relaxation_seed(relaxation_seeds),
+            helical_regions=_helical_regions(constraint),
+            rigid_groups=_rigid_groups(constraint),
+        )
+    elapsed_time_structure_generation = time.time() - start_time_structure_generation
+
+    # pull the distance maps out of the tensor and convert to numpy
+    distance_maps = sym_distance_maps.detach().cpu().numpy()
+    return distance_maps, coordinates, 0, elapsed_time_prediction, elapsed_time_structure_generation
 
 
 def generate_backend(
@@ -986,9 +1268,11 @@ def generate_backend(
     constraint : Constraint or None, optional
         A starling.inference.constraints.Constraint used to guide sampling.
         Regions a HelicityConstraint names are also built as ideal
-        right-handed alpha-helices in the 3D structures, if
+        right-handed alpha-helices in the 3D structures, and the folded
+        domains of a StructureConstraint are built into them, if
         return_structures is True (see :func:`_reconstruct_coordinates`).
-        Default is None (no guidance).
+        A StructureConstraint can only be used with its own sequence, and
+        is experimental (see its docstring). Default is None (no guidance).
 
     encoder_path : str, optional
         Path to a custom encoder model checkpoint file to use instead of the default.
@@ -1095,102 +1379,72 @@ def generate_backend(
         ## -----------------------------------------
         ## Start of prediction cycle for this sequence
 
-        start_time_prediction = time.time()
-
         # get sequence
         sequence = sequence_dict[seq_name]
+        _check_constraint_sequence(constraint, sequence)
 
-        if remove_errors:
-            # sample, screen and top-up until we have the requested number of
-            # physically plausible conformers
+        # A constraint with fraction_of_conformers below 1 is applied to the
+        # first so-many conformers only. Each group of conformers that shares
+        # the same constraints is generated as an ensemble of its own (so its
+        # structures are built, relaxed and screened with exactly those
+        # constraints) and the groups are joined in order. With every
+        # fraction at 1 there is one group, the whole ensemble.
+        conformer_groups = split_conformers_by_constraint(constraint, conformations)
+        if verbose and len(conformer_groups) > 1:
+            print(f"Constraints by conformer:\n{describe_conformer_groups(conformer_groups)}")
+
+        group_distance_maps = []
+        group_coordinates = []
+        n_discarded = 0
+        elapsed_time_prediction = 0.0
+        elapsed_time_structure_generation = 0.0
+        for group_conformations, group_constraint in conformer_groups:
             (
-                final_distance_maps,
-                filtered_coordinates,
-                n_discarded,
-            ) = _generate_error_filtered_conformers(
+                maps,
+                coordinates,
+                group_discarded,
+                group_time_prediction,
+                group_time_structure_generation,
+            ) = _generate_conformers(
                 sampler,
                 sequence,
-                conformations,
+                group_conformations,
                 batch_size,
                 show_per_step_progress_bar,
-                constraint,
+                group_constraint,
                 return_structures,
                 device,
                 show_progress_bar,
-                verbose=verbose,
-                max_rounds=max_error_filter_rounds,
-                relax=relax,
-                ionic_strength=ionic_strength,
-                compile_forces=compile_forces,
-                relaxation_seeds=relaxation_seeds,
+                verbose,
+                remove_errors,
+                max_error_filter_rounds,
+                relax,
+                ionic_strength,
+                compile_forces,
+                relaxation_seeds,
             )
+            group_distance_maps.append(maps)
+            group_coordinates.append(coordinates)
+            n_discarded += group_discarded
+            elapsed_time_prediction += group_time_prediction
+            elapsed_time_structure_generation += group_time_structure_generation
 
-            end_time_prediction = time.time()
-            start_time_structure_generation = time.time()
+        final_distance_maps = np.concatenate(group_distance_maps, axis=0)
 
-            if return_structures:
-                ssprotein = SSTrajectory(
-                    TRJ=create_ca_topology_from_coords(sequence, filtered_coordinates)
-                ).proteinTrajectoryList[0]
-            else:
-                ssprotein = None
-
-            end_time_structure_generation = time.time()
-
-            if verbose:
-                print(
-                    f"Error filtering: discarded {n_discarded} erroneous "
-                    f"conformation(s); returning {len(final_distance_maps)} "
-                    f"clean conformation(s)."
-                )
-
+        if return_structures:
+            # make traj as an sstrajectory object and extract out the ssprotein object
+            ssprotein = SSTrajectory(
+                TRJ=create_ca_topology_from_coords(sequence, np.concatenate(group_coordinates, axis=0))
+            ).proteinTrajectoryList[0]
         else:
-            sym_distance_maps = _sample_distance_maps(
-                sampler,
-                sequence,
-                conformations,
-                batch_size,
-                show_per_step_progress_bar,
-                constraint,
+            ssprotein = None
+
+        if remove_errors and verbose:
+            print(
+                f"Error filtering: discarded {n_discarded} erroneous "
+                f"conformation(s); returning {len(final_distance_maps)} "
+                f"clean conformation(s)."
             )
-
-            end_time_prediction = time.time()
-
-            # set time at which we start structure generation to 0
-            start_time_structure_generation = time.time()
-
-            # we initialize this to 0 and will update as needed (or not)
-            end_time_structure_generation = time.time()
-
-            # do ensemble reconstruction if requested
-            if return_structures:
-                coordinates = _reconstruct_coordinates(
-                    sequence,
-                    sym_distance_maps,
-                    ionic_strength,
-                    device,
-                    batch_size,
-                    show_progress_bar,
-                    relax,
-                    verbose,
-                    compile_forces=compile_forces,
-                    relaxation_seed=_next_relaxation_seed(relaxation_seeds),
-                    helical_regions=_helical_regions(constraint),
-                )
-
-                # make traj as an sstrajectory object and extract out the ssprotein object
-                ssprotein = SSTrajectory(
-                    TRJ=create_ca_topology_from_coords(sequence, coordinates)
-                ).proteinTrajectoryList[0]
-
-                end_time_structure_generation = time.time()
-
-            # if no structures are requested, set ssprotein to None
-            else:
-                ssprotein = None
-
-            # pull the distance maps out of the tensor and convert to numpy
-            final_distance_maps = sym_distance_maps.detach().cpu().numpy()
 
         # capture this now: final_distance_maps is deleted below when
         # return_data is False, but the verbose summary still needs the count
@@ -1243,8 +1497,6 @@ def generate_backend(
             pbar.update(1)
 
         if verbose:
-            elapsed_time_structure_generation = end_time_structure_generation - start_time_structure_generation
-            elapsed_time_prediction = end_time_prediction - start_time_prediction
             total_time = elapsed_time_structure_generation + elapsed_time_prediction
 
             print(f"\n\n##### SUMMARY OF SEQUENCE PREDICTION ({num + 1}/{len(sequence_dict)}) #####")

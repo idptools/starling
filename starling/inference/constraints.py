@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import math
+import os
 import warnings
 from abc import ABC
-from numbers import Integral
-from typing import TYPE_CHECKING, Tuple
+from collections.abc import Mapping, Sequence
+from numbers import Integral, Real
+from typing import TYPE_CHECKING, Any, Tuple
 
 import torch
 from einops import rearrange, reduce
 from tqdm.auto import tqdm
 
 from starling import configs
+from starling.structure.rigid_groups import RigidGroup, validate_rigid_groups
+from starling.structure.template import StructureTemplate, structure_template_from_pdb
 from starling.utilities import deterministic_cudnn, helix_dm
 from starling.utilities import symmetrize_tensor_distance_maps as symmetrize_distance_maps
 
@@ -66,6 +70,17 @@ DEFAULT_HELICITY_ITERATIONS = 4
 # from the start (1.25 against 1.29 A in the test above) for half the cost.
 DEFAULT_HELICITY_GUIDANCE_START = 0.5
 
+# Side length of the (padded) distance maps the VAE decodes
+DISTANCE_MAP_SIZE = 384
+
+# Gradient iterations StructureConstraint runs per guided step (see
+# DEFAULT_HELICITY_ITERATIONS for why more than one is needed). With ubiquitin
+# (76 residues, PDB 1UBQ) between two disordered tails, its block of the
+# distance maps was 4.2 A (RMSD) from the crystal structure's distances with
+# 1 iteration and 2.9 A with 4, against 1.5 A for the real domain passed
+# through the VAE and 25.7 A without guidance.
+DEFAULT_STRUCTURE_ITERATIONS = 4
+
 
 class Constraint(ABC):
     """
@@ -101,6 +116,7 @@ class Constraint(ABC):
         guidance_start=0.0,
         guidance_end=1.0,
         iterations=1,
+        fraction_of_conformers=1.0,
     ):
         """Initialize base constraint with common parameters.
 
@@ -127,17 +143,33 @@ class Constraint(ABC):
             the corrected clean estimate again and moves it further down the
             gradient, so the cost of guidance grows in proportion. More
             iterations hold a constraint the model resists more tightly.
+        fraction_of_conformers : float, default=1.0
+            Fraction of the conformers of an ensemble the constraint is
+            applied to, from 0.0 (none) to 1.0 (all of them). ``generate()``
+            applies the constraint to the first
+            ``fraction_of_conformers * conformations`` conformers of the
+            ensemble (rounded to a whole number, see
+            :meth:`n_constrained_conformers`) and generates the rest
+            without it; see :func:`split_conformers_by_constraint`. A
+            sampler called directly guides every conformer it is given.
 
         Raises
         ------
         ValueError
-            If ``schedule`` is not one of the accepted values, or
-            ``iterations`` is not a positive integer.
+            If ``schedule`` is not one of the accepted values,
+            ``iterations`` is not a positive integer, or
+            ``fraction_of_conformers`` is not a number from 0 to 1.
         """
         if schedule not in VALID_SCHEDULES:
             raise ValueError(f"schedule must be one of {VALID_SCHEDULES}; got {schedule!r}")
         if isinstance(iterations, bool) or not isinstance(iterations, Integral) or iterations < 1:
             raise ValueError(f"iterations must be a positive integer; got {iterations!r}")
+        if (
+            isinstance(fraction_of_conformers, bool)
+            or not isinstance(fraction_of_conformers, Real)
+            or not 0.0 <= fraction_of_conformers <= 1.0
+        ):
+            raise ValueError(f"fraction_of_conformers must be a number from 0 to 1; got {fraction_of_conformers!r}")
 
         # These will be set by the sampler
         self.encoder_model: VAE | None = None
@@ -153,6 +185,24 @@ class Constraint(ABC):
         self.guidance_start = guidance_start
         self.guidance_end = guidance_end
         self.iterations = int(iterations)
+        self.fraction_of_conformers = float(fraction_of_conformers)
+
+    def n_constrained_conformers(self, n_conformers: int) -> int:
+        """
+        How many conformers of an ensemble this constraint is applied to.
+
+        Parameters
+        ----------
+        n_conformers : int
+            Number of conformers in the ensemble.
+
+        Returns
+        -------
+        int
+            ``fraction_of_conformers * n_conformers`` rounded to the nearest
+            whole number (a half rounds up), so between 0 and n_conformers.
+        """
+        return math.floor(self.fraction_of_conformers * n_conformers + 0.5)
 
     def helical_regions(self) -> list[tuple[int, int]]:
         """
@@ -166,6 +216,32 @@ class Constraint(ABC):
             (and a MultiConstraint that holds one).
         """
         return []
+
+    def rigid_groups(self) -> list[RigidGroup]:
+        """
+        Folded regions this constraint asks to be put into 3D structures.
+
+        Returns
+        -------
+        list of RigidGroup
+            Groups of residues with known coordinates (see
+            starling.structure.rigid_groups). Empty for every constraint
+            except StructureConstraint (and a MultiConstraint that holds one).
+        """
+        return []
+
+    def required_sequence(self) -> str | None:
+        """
+        The sequence this constraint can only be used with, if there is one.
+
+        Returns
+        -------
+        str or None
+            None for every constraint except StructureConstraint (and a
+            MultiConstraint that holds one), whose rigid groups belong to
+            particular residues of a particular sequence.
+        """
+        return None
 
     def _setup_constraint(self):
         """Set up constraint-specific resources."""
@@ -847,6 +923,231 @@ class HelicityConstraint(Constraint):
         return per_batch_loss, per_batch_loss.mean()
 
 
+class StructureConstraint(Constraint):
+    """
+    Hold parts of the sequence in a known folded structure (EXPERIMENTAL).
+
+    .. warning::
+
+       This constraint is experimental, and how it is used may change. The
+       folded parts are held as they are in the known structure (to a few
+       tenths of an Angstrom in the 3D structures). How the disordered
+       regions interact with them has not been validated: STARLING was
+       trained on disordered proteins alone, so attraction between a
+       disordered region and a folded domain is likely to be
+       under-represented. Check an ensemble against something you trust
+       before relying on it.
+
+    The constraint takes a :class:`~starling.structure.template.StructureTemplate`:
+    a full sequence, and the rigid groups in it whose C-alpha coordinates
+    are known (folded domains, usually read from a PDB file with
+    :meth:`from_pdb`). The rest of the sequence is disordered and is
+    generated around the folded parts. Like :class:`HelicityConstraint` it
+    works in two places, because STARLING's distance maps can only hold a
+    folded domain approximately.
+
+    1. During sampling, guidance pulls every pair of residues in the same
+       rigid group towards its distance in the known structure. The
+       domain's block of the distance maps ends up within 2-3 A (RMSD) of
+       the structure's distances, and the disordered residues are denoised
+       around a domain of about the right size and shape.
+    2. When 3D structures are made (``generate(return_structures=True)``),
+       the exact distances are written into the maps before they are
+       turned into coordinates, the known coordinates are superimposed on
+       each group, and the groups are held rigid while the disordered
+       residues relax around them (``rigid_groups`` of
+       :func:`starling.minimizer.relax_conformations`). The structures
+       therefore hold each domain to a few tenths of an Angstrom; the
+       distance maps are left as sampled.
+
+    Different rigid groups are guided, built and held separately, so they
+    are free to move relative to one another.
+
+    Occasionally (1 conformation in 100 for ubiquitin between two tails) a
+    disordered region is caught against the domain it is joined to and
+    relaxation leaves a bond or two about 6 A long.
+    ``generate(remove_errors=True)`` finds and replaces such conformations.
+
+    Structures built later from the distance maps alone
+    (``Ensemble.build_ensemble_trajectory()``, or ``starling2pdb``) do not
+    know about the constraint and hold the folded parts only approximately.
+    """
+
+    def __init__(
+        self,
+        template: StructureTemplate,
+        force_constant: float = 2.0,
+        iterations: int = DEFAULT_STRUCTURE_ITERATIONS,
+        **kwargs: Any,
+    ) -> None:
+        """Create a constraint holding the rigid groups of a template in their known shape.
+
+        Parameters
+        ----------
+        template : StructureTemplate
+            The full sequence and the rigid groups in it (see
+            :mod:`starling.structure.template`). ``generate()`` must be
+            given this sequence, ``template.sequence``.
+        force_constant : float, default=2.0
+            Force constant for the harmonic potential.
+        iterations : int, default=DEFAULT_STRUCTURE_ITERATIONS
+            Number of gradient iterations per guided step (see
+            :class:`Constraint`). A folded domain needs more than the single
+            iteration other constraints use, because the diffusion model
+            works against it.
+        **kwargs
+            Additional parameters passed to parent Constraint class
+
+        Raises
+        ------
+        TypeError
+            If ``template`` is not a StructureTemplate.
+        """
+        super().__init__(iterations=iterations, **kwargs)
+        if not isinstance(template, StructureTemplate):
+            raise TypeError(f"template must be a StructureTemplate, got {type(template).__name__}")
+
+        self.template = template
+        self.force_constant = force_constant
+
+        # These will be initialized when the model is available
+        self.reference: torch.Tensor | None = None
+        self.mask: torch.Tensor | None = None
+
+    @classmethod
+    def from_pdb(
+        cls,
+        pdb_path: str | os.PathLike[str],
+        chain: str | None = None,
+        n_terminal: str = "",
+        c_terminal: str = "",
+        loops: Mapping[int, str] | None = None,
+        domains: Sequence[tuple[int, int]] | None = None,
+        **kwargs: Any,
+    ) -> "StructureConstraint":
+        """
+        Create the constraint from one chain of a PDB file (EXPERIMENTAL).
+
+        See the warning on :class:`StructureConstraint`. The chain's residues are held in the shape they have in the file,
+        and disordered residues can be added to them; see
+        :func:`starling.structure.template.structure_template_from_pdb`,
+        which this calls.
+
+        Parameters
+        ----------
+        pdb_path : str or os.PathLike
+            Path to a PDB file. Its first model is used, and only C-alpha
+            atoms are read.
+        chain : str, optional
+            Identifier of the chain to use. Needed only if the file holds
+            more than one protein chain.
+        n_terminal : str, default=""
+            Sequence of a disordered tail to add before the chain.
+        c_terminal : str, default=""
+            Sequence of a disordered tail to add after the chain.
+        loops : dict of int to str, optional
+            Disordered loops to add, as {residue number: sequence}: each
+            loop goes between the residue with that number (as numbered in
+            the PDB file) and the next one.
+        domains : list of (int, int), optional
+            The folded domains of the chain, each as (first, last) residue
+            numbers as in the PDB file, both included. Each is held rigid on
+            its own, and residues outside every domain are treated as
+            disordered. By default the whole chain is one rigid body.
+        **kwargs
+            Passed on to :class:`StructureConstraint` (``force_constant``,
+            ``iterations``, ``constraint_weight``, ...).
+
+        Returns
+        -------
+        StructureConstraint
+            The constraint. Its ``sequence`` is the full sequence to give
+            to ``generate()``.
+        """
+        template = structure_template_from_pdb(
+            pdb_path, chain=chain, n_terminal=n_terminal, c_terminal=c_terminal, loops=loops, domains=domains
+        )
+        return cls(template, **kwargs)
+
+    @property
+    def sequence(self) -> str:
+        """str: The full sequence the constraint applies to; give this to ``generate()``."""
+        return self.template.sequence
+
+    def rigid_groups(self) -> list[RigidGroup]:
+        """
+        The folded regions this constraint asks to be put into 3D structures.
+
+        Returns
+        -------
+        list of RigidGroup
+            The template's rigid groups.
+        """
+        return list(self.template.rigid_groups)
+
+    def required_sequence(self) -> str | None:
+        """
+        The sequence this constraint can only be used with.
+
+        Returns
+        -------
+        str
+            The template's sequence.
+        """
+        return self.template.sequence
+
+    def _setup_constraint(self) -> None:
+        """Check the template fits the sequence being generated, then set up device-specific tensors."""
+        if self.sequence_length != len(self.template.sequence):
+            raise ValueError(
+                f"StructureConstraint was made for a sequence of {len(self.template.sequence)} residues but is being "
+                f"used to generate one of {self.sequence_length}. Pass the constraint's own sequence "
+                "(constraint.sequence) to generate()."
+            )
+        if self.encoder_model is None:
+            return
+        if self.device is None:
+            raise RuntimeError("Constraint device is unavailable before initialization")
+
+        # the reference distance of every pair of residues in the same rigid
+        # group, and a mask that picks each of those pairs out once
+        self.reference = torch.zeros((DISTANCE_MAP_SIZE, DISTANCE_MAP_SIZE), device=self.device)
+        self.mask = torch.zeros((DISTANCE_MAP_SIZE, DISTANCE_MAP_SIZE), device=self.device)
+        for group in self.template.rigid_groups:
+            indices = torch.tensor(group.indices, device=self.device)
+            distances = torch.as_tensor(group.reference_distances(), dtype=torch.float32, device=self.device)
+            self.reference[indices[:, None], indices[None, :]] = distances
+            self.mask[indices[:, None], indices[None, :]] = torch.triu(torch.ones_like(distances), diagonal=1)
+
+    def compute_loss(self, distance_maps: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Compute the structure loss for uncropped distance maps.
+
+        The loss is a harmonic penalty on each pair's deviation from its
+        distance in the known structure, averaged over every pair of
+        residues that are in the same rigid group.
+
+        Parameters
+        ----------
+        distance_maps : torch.Tensor
+            Distance maps in Angstroms, shape (batch, 1, 384, 384).
+
+        Returns
+        -------
+        Tuple[torch.Tensor, torch.Tensor]
+            Per-batch loss and mean loss, in Angstroms squared times the
+            force constant.
+        """
+        if self.reference is None or self.mask is None:
+            raise RuntimeError("StructureConstraint must be initialized first")
+        deviation = (distance_maps - self.reference) * self.mask
+        pair_loss = 0.5 * self.force_constant * deviation**2
+        per_batch_loss = reduce(pair_loss, "b c h w -> b", "sum") / self.mask.sum()
+
+        # Return per-batch and mean loss
+        return per_batch_loss, per_batch_loss.mean()
+
+
 class DistanceConstraint(Constraint):
     def __init__(self, resid1, resid2, target, tolerance=0.0, force_constant=2.0, **kwargs):
         """Create constraint for distance between two residues.
@@ -1017,6 +1318,12 @@ class MultiConstraint(Constraint):
         those whose guidance window the step is in, so a HelicityConstraint
         in a list is guided as hard as it is on its own.
 
+        Each sub-constraint also keeps its own ``fraction_of_conformers``:
+        ``generate()`` applies each one to the first so-many conformers of
+        the ensemble, so the conformers a constraint with a smaller fraction
+        is applied to are among those a constraint with a larger fraction
+        is applied to (see :func:`split_conformers_by_constraint`).
+
         Parameters
         ----------
         constraints : list
@@ -1047,6 +1354,25 @@ class MultiConstraint(Constraint):
         self.guidance_starts = [constraint.guidance_start for constraint in constraints]
         self.guidance_ends = [constraint.guidance_end for constraint in constraints]
 
+    def with_constraints(self, constraints: list[Constraint]) -> "MultiConstraint":
+        """
+        A MultiConstraint like this one that combines a different list of constraints.
+
+        Parameters
+        ----------
+        constraints : list of Constraint
+            The constraints to combine, usually some of this one's.
+
+        Returns
+        -------
+        MultiConstraint
+            A new MultiConstraint with this one's schedule and verbosity.
+        """
+        with warnings.catch_warnings():
+            # this MultiConstraint already warned about schedules it ignores
+            warnings.simplefilter("ignore")
+            return MultiConstraint(constraints, schedule=self.schedule, verbose=self.verbose)
+
     def helical_regions(self) -> list[tuple[int, int]]:
         """
         Regions the combined constraints ask to be built as helices in 3D structures.
@@ -1059,6 +1385,37 @@ class MultiConstraint(Constraint):
         """
         return [region for constraint in self.constraints for region in constraint.helical_regions()]
 
+    def rigid_groups(self) -> list[RigidGroup]:
+        """
+        Folded regions the combined constraints ask to be put into 3D structures.
+
+        Returns
+        -------
+        list of RigidGroup
+            Every sub-constraint's rigid groups.
+        """
+        return [group for constraint in self.constraints for group in constraint.rigid_groups()]
+
+    def required_sequence(self) -> str | None:
+        """
+        The sequence the combined constraints can only be used with, if there is one.
+
+        Returns
+        -------
+        str or None
+            The sequence the sub-constraints need, or None if none of them
+            needs a particular one.
+
+        Raises
+        ------
+        ValueError
+            If two sub-constraints need different sequences.
+        """
+        sequences = {constraint.required_sequence() for constraint in self.constraints} - {None}
+        if len(sequences) > 1:
+            raise ValueError("the constraints in a MultiConstraint were made for different sequences")
+        return sequences.pop() if sequences else None
+
     def initialize(self, encoder_model, latent_space_scaling_factor, n_steps, sequence_length):
         """Initialize all constraints with the model parameters."""
         super().initialize(encoder_model, latent_space_scaling_factor, n_steps, sequence_length)
@@ -1066,6 +1423,20 @@ class MultiConstraint(Constraint):
         # Initialize all subconstraints
         for constraint in self.constraints:
             constraint.initialize(encoder_model, latent_space_scaling_factor, n_steps, sequence_length)
+
+        # two StructureConstraints must not both claim a residue, and a helix
+        # cannot be asked for inside a folded domain; both would otherwise only
+        # fail once sampling is over and the 3D structures are being made
+        in_rigid_group = [False] * sequence_length
+        for group in validate_rigid_groups(self.rigid_groups(), sequence_length):
+            for index in group.indices:
+                in_rigid_group[index] = True
+        for start, end in self.helical_regions():
+            if any(in_rigid_group[max(start, 0) : end]):
+                raise ValueError(
+                    f"helical region ({start}, {end}) overlaps a folded domain held by a StructureConstraint; a residue "
+                    "can be held by only one of them"
+                )
 
         return self
 
@@ -1128,6 +1499,125 @@ class MultiConstraint(Constraint):
             return per_batch, per_batch.mean()
         per_batch = torch.stack(losses).sum(dim=0)
         return per_batch, per_batch.mean()
+
+
+def split_conformers_by_constraint(
+    constraint: Constraint | None, n_conformers: int
+) -> list[tuple[int, Constraint | None]]:
+    """
+    Divide the conformers of an ensemble into groups that share the same constraints.
+
+    A constraint is applied to the first ``fraction_of_conformers`` of the
+    conformers (see :meth:`Constraint.n_constrained_conformers`), and each
+    constraint of a MultiConstraint to its own fraction. The conformers
+    therefore fall into consecutive groups, each generated with the same
+    constraints: with a HelicityConstraint at 0.2 and an RgConstraint at 0.5
+    in a list and 100 conformers, conformers 0-19 have both, 20-49 have the
+    RgConstraint alone, and 50-99 have neither. ``generate()`` generates
+    each group as an ensemble of its own and joins them in this order.
+
+    Putting every constraint on the first conformers makes the constrained
+    sets nested, as in the example. For constraints that are applied to
+    different conformers, generate the parts separately and join them.
+
+    Parameters
+    ----------
+    constraint : Constraint or None
+        The constraint guiding sampling (a MultiConstraint for several), or
+        None for no constraint. Objects with no ``fraction_of_conformers``
+        attribute are applied to every conformer.
+    n_conformers : int
+        Number of conformers in the ensemble.
+
+    Returns
+    -------
+    list of (int, Constraint or None)
+        For each group, in order, how many conformers it has (at least one)
+        and the constraint to generate them with: ``constraint`` itself, a
+        MultiConstraint holding those of its constraints that apply, or
+        None where none does. The counts add up to n_conformers.
+
+    Warns
+    -----
+    UserWarning
+        If rounding leaves a constraint with a fraction above 0 applied to
+        no conformer, or one with a fraction below 1 applied to all of them.
+    """
+    if constraint is None:
+        return [(n_conformers, None)]
+
+    members: list[Any] = list(constraint.constraints) if isinstance(constraint, MultiConstraint) else [constraint]
+
+    # how many conformers, counted from the first, each constraint is applied to
+    counts = []
+    for member in members:
+        if isinstance(member, MultiConstraint) and any(
+            getattr(nested, "fraction_of_conformers", 1.0) != 1.0 for nested in member.constraints
+        ):
+            raise ValueError(
+                "fraction_of_conformers is not supported on a constraint inside a MultiConstraint that is itself "
+                "inside a MultiConstraint; put the constraints in one list"
+            )
+        fraction = float(getattr(member, "fraction_of_conformers", 1.0))
+        n_constrained = getattr(member, "n_constrained_conformers", None)
+        count = n_constrained(n_conformers) if callable(n_constrained) else n_conformers
+        if (count == 0 and fraction > 0.0) or (count == n_conformers and fraction < 1.0):
+            warnings.warn(
+                f"{type(member).__name__} has fraction_of_conformers={fraction:g}, which for {n_conformers} "
+                f"conformer(s) rounds to {count}: the constraint is applied to "
+                f"{'none' if count == 0 else 'all'} of them.",
+                stacklevel=2,
+            )
+        counts.append(count)
+
+    # a group runs from one count to the next: the constraints applied to
+    # its conformers are those whose count reaches past where it starts
+    boundaries = sorted({0, n_conformers, *counts})
+    groups: list[tuple[int, Constraint | None]] = []
+    for start, end in zip(boundaries[:-1], boundaries[1:]):
+        applied = [member for member, count in zip(members, counts) if count > start]
+        group_constraint: Constraint | None
+        if not applied:
+            group_constraint = None
+        elif len(applied) == len(members):
+            group_constraint = constraint
+        else:
+            # only a MultiConstraint has more than one member, so only one can be applied in part
+            assert isinstance(constraint, MultiConstraint)
+            group_constraint = constraint.with_constraints(applied)
+        groups.append((end - start, group_constraint))
+
+    assert sum(size for size, _ in groups) == n_conformers, "every conformer has to be in exactly one group"
+    return groups
+
+
+def describe_conformer_groups(groups: Sequence[tuple[int, Constraint | None]]) -> str:
+    """
+    Say in words which conformers of an ensemble get which constraints.
+
+    Parameters
+    ----------
+    groups : sequence of (int, Constraint or None)
+        The groups :func:`split_conformers_by_constraint` returns.
+
+    Returns
+    -------
+    str
+        One line per group, giving its conformers (0-based, as they are
+        ordered in the ensemble) and the names of its constraints.
+    """
+    lines = []
+    start = 0
+    for size, constraint in groups:
+        if constraint is None:
+            names = "no constraint"
+        elif isinstance(constraint, MultiConstraint):
+            names = ", ".join(type(member).__name__ for member in constraint.constraints)
+        else:
+            names = type(constraint).__name__
+        lines.append(f"  conformers {start} to {start + size - 1}: {names}")
+        start += size
+    return "\n".join(lines)
 
 
 class ConstraintLogger:

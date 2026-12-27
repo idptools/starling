@@ -25,6 +25,8 @@ starling.inference.constraints.StericClashConstraint
       ~StericClashConstraint.guide
       ~StericClashConstraint.helical_regions
       ~StericClashConstraint.initialize
+      ~StericClashConstraint.required_sequence
+      ~StericClashConstraint.rigid_groups
       ~StericClashConstraint.should_apply_guidance
    
    

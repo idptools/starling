@@ -201,14 +201,15 @@ def left_handed_frames(coordinates: np.ndarray, regions: Sequence[HelicalRegion]
     return left_residual < right_residual
 
 
-def build_helices(coordinates: npt.ArrayLike, regions: Iterable[Sequence[int]]) -> np.ndarray:
+def build_helices(coordinates: npt.ArrayLike, regions: Iterable[Sequence[int]], mirror: bool = True) -> np.ndarray:
     """
     Replace regions of a set of conformations with ideal right-handed alpha-helices.
 
     For each conformation:
 
     1. If its helical regions are better matched by left-handed helices, the
-       whole conformation is mirrored (which changes no distance).
+       whole conformation is mirrored (which changes no distance), unless
+       mirror is False.
     2. Working from the N-terminus, each region is replaced by an ideal
        helix superimposed on the residues it replaces.
     3. The residues before the helix are shifted rigidly by however far the
@@ -232,6 +233,12 @@ def build_helices(coordinates: npt.ArrayLike, regions: Iterable[Sequence[int]]) 
         Helical regions as (start, end) residue indices, 0-based with end
         exclusive. Overlapping regions are merged, and regions shorter than
         MIN_HELIX_RESIDUES (4) are skipped with a warning.
+    mirror : bool, optional
+        Whether a conformation may be mirrored to make its helical regions
+        right-handed. Pass False if something else in the conformations
+        already fixes their handedness (a folded domain, see
+        starling.structure.rigid_groups); a right-handed helix is then
+        built onto each region whichever way it turned. Default True.
 
     Returns
     -------
@@ -259,9 +266,10 @@ def build_helices(coordinates: npt.ArrayLike, regions: Iterable[Sequence[int]]) 
     if not helical_regions:
         return xyz[0] if single_frame else xyz
 
-    # mirroring negates one axis, which turns every left-handed helix in the
-    # conformation into a right-handed one without changing any distance
-    xyz[left_handed_frames(xyz, helical_regions), :, 0] *= -1.0
+    if mirror:
+        # mirroring negates one axis, which turns every left-handed helix in the
+        # conformation into a right-handed one without changing any distance
+        xyz[left_handed_frames(xyz, helical_regions), :, 0] *= -1.0
 
     for start, end in helical_regions:
         replaced = xyz[:, start:end].copy()

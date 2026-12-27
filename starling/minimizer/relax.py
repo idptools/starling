@@ -44,11 +44,8 @@ from tqdm.auto import tqdm
 from starling import configs
 from starling.minimizer.fire import FIREParameters, ForceFunction, fire_minimize
 from starling.minimizer.forcefield import ENERGY_TERMS, MpipiGG, pairwise_distances
-from starling.minimizer.helix_restraints import (
-    DEFAULT_HELIX_FORCE_CONSTANT,
-    HelixRestraints,
-    helix_excluded_pairs,
-)
+from starling.minimizer.group_restraints import DEFAULT_GROUP_FORCE_CONSTANT, GroupRestraints, group_excluded_pairs
+from starling.minimizer.helix_restraints import DEFAULT_HELIX_FORCE_CONSTANT
 from starling.minimizer.langevin import DEFAULT_TEMPERATURE_K, langevin_thermalize
 from starling.minimizer.parameters import BOND_LENGTH
 from starling.minimizer.restraints import (
@@ -59,6 +56,8 @@ from starling.minimizer.restraints import (
     DistanceRestraints,
 )
 from starling.structure.helix import buildable_helical_regions
+from starling.structure.rigid_groups import RigidGroup, disordered_region_labels, validate_rigid_groups
+from starling.utilities import helix_dm
 
 if TYPE_CHECKING:
     import mdtraj as md
@@ -403,41 +402,122 @@ def _to_diagnostics(chunks: list[dict[str, torch.Tensor]]) -> GeometryDiagnostic
     return GeometryDiagnostics(**values)
 
 
-def _impose_helices_on_reference(
-    reference: np.ndarray | torch.Tensor, helix_restraints: HelixRestraints
+def _restrained_groups(
+    helical_regions: Sequence[tuple[int, int]],
+    helix_force_constant: float,
+    rigid_groups: Sequence[RigidGroup],
+    rigid_group_force_constant: float,
+    n_residues: int,
+) -> tuple[list[np.ndarray], list[np.ndarray], list[float]]:
+    """
+    The groups of residues held in shape during relaxation: helices, then rigid groups.
+
+    Parameters
+    ----------
+    helical_regions : sequence of (int, int)
+        Regions held as ideal alpha-helices, as (start, end) residue
+        indices, 0-based with end exclusive.
+    helix_force_constant : float
+        Stiffness holding each helix residue in place in kJ mol^-1 A^-2.
+    rigid_groups : sequence of RigidGroup
+        Groups of residues held at the distances of their known coordinates.
+    rigid_group_force_constant : float
+        Stiffness holding each rigid-group residue in place in
+        kJ mol^-1 A^-2.
+    n_residues : int
+        Number of residues in the sequence.
+
+    Returns
+    -------
+    tuple
+        [0] list of np.ndarray: the residue indices of each group.
+        [1] list of np.ndarray: the distances each group is held at, in
+            Angstroms, shape (n_group, n_group).
+        [2] list of float: the stiffness holding each group's residues.
+
+    Raises
+    ------
+    ValueError
+        If a helical region and a rigid group share a residue.
+    """
+    in_helix = np.zeros(n_residues, dtype=bool)
+    for start, end in helical_regions:
+        in_helix[start:end] = True
+    for group in rigid_groups:
+        if in_helix[group.indices].any():
+            raise ValueError(
+                f"residue(s) {group.indices[in_helix[group.indices]].tolist()} are in both a helical region and a "
+                "rigid group; a residue can be held by only one of them"
+            )
+
+    index_groups = [np.arange(start, end) for start, end in helical_regions]
+    references: list[np.ndarray] = [helix_dm(end - start) for start, end in helical_regions]
+    force_constants = [float(helix_force_constant)] * len(helical_regions)
+    for group in rigid_groups:
+        index_groups.append(group.indices)
+        references.append(group.reference_distances())
+        force_constants.append(float(rigid_group_force_constant))
+    return index_groups, references, force_constants
+
+
+def _impose_groups_on_reference(
+    reference: np.ndarray | torch.Tensor, group_restraints: GroupRestraints
 ) -> np.ndarray | torch.Tensor:
     """
-    Write ideal helix distances into the helical regions of the reference maps.
+    Write each restrained group's own distances into the reference maps.
 
     Parameters
     ----------
     reference : np.ndarray or torch.Tensor
         Reference distance maps in Angstroms, shape (n_frames, n, n).
-    helix_restraints : HelixRestraints
-        The helix restraints, which know the regions.
+    group_restraints : GroupRestraints
+        The group restraints, which know the groups and their distances.
 
     Returns
     -------
     np.ndarray or torch.Tensor
-        A copy of the maps, of the same type, with each helical region's
-        block replaced by ideal alpha-helix distances.
+        A copy of the maps, of the same type, with each group's block
+        replaced by its reference distances (ideal alpha-helix distances
+        for a helix).
     """
     if isinstance(reference, torch.Tensor):
-        imposed = helix_restraints.impose_on_reference(reference.detach().cpu().numpy())
+        imposed = group_restraints.impose_on_reference(reference.detach().cpu().numpy())
         return torch.as_tensor(imposed, dtype=reference.dtype, device=reference.device)
-    return helix_restraints.impose_on_reference(reference)
+    return group_restraints.impose_on_reference(reference)
 
 
-def _with_helix_forces(force_function: ForceFunction, helix_restraints: HelixRestraints) -> ForceFunction:
+def _same_disordered_region(rigid_groups: Sequence[RigidGroup], n_residues: int) -> np.ndarray:
     """
-    Add helix restraint forces to a force function.
+    Pairs of residues that are in the same disordered region.
+
+    Parameters
+    ----------
+    rigid_groups : sequence of RigidGroup
+        The rigid groups of the sequence.
+    n_residues : int
+        Number of residues in the sequence.
+
+    Returns
+    -------
+    np.ndarray
+        Boolean array of shape (n_residues, n_residues), True where both
+        residues are disordered and no rigid-group residue lies between
+        them in sequence.
+    """
+    labels = disordered_region_labels(rigid_groups, n_residues)
+    return np.asarray((labels[:, None] == labels[None, :]) & (labels[:, None] > 0))
+
+
+def _with_group_forces(force_function: ForceFunction, group_restraints: GroupRestraints) -> ForceFunction:
+    """
+    Add group restraint forces to a force function.
 
     Parameters
     ----------
     force_function : ForceFunction
         Function returning the Mpipi-GG and global-shape restraint forces.
-    helix_restraints : HelixRestraints
-        The helix restraints to add.
+    group_restraints : GroupRestraints
+        The group restraints to add.
 
     Returns
     -------
@@ -445,21 +525,21 @@ def _with_helix_forces(force_function: ForceFunction, helix_restraints: HelixRes
         Function returning the sum of both forces, in kJ/mol/Angstrom.
     """
 
-    def force_with_helices(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
-        return force_function(x, index) + helix_restraints.forces(x)
+    def force_with_groups(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+        return force_function(x, index) + group_restraints.forces(x)
 
-    return force_with_helices
+    return force_with_groups
 
 
-def _energies_with_helices(
+def _energies_with_groups(
     forcefield: MpipiGG,
     restraints: DistanceRestraints,
-    helix_restraints: HelixRestraints | None,
+    group_restraints: GroupRestraints | None,
     coordinates: torch.Tensor,
     frame_index: torch.Tensor,
 ) -> dict[str, torch.Tensor]:
     """
-    Energies of a batch of conformations, with any helix restraints counted as restraint energy.
+    Energies of a batch of conformations, with any group restraints counted as restraint energy.
 
     Parameters
     ----------
@@ -467,8 +547,8 @@ def _energies_with_helices(
         The force field.
     restraints : DistanceRestraints
         The global-shape restraints.
-    helix_restraints : HelixRestraints or None
-        The helix restraints, if any.
+    group_restraints : GroupRestraints or None
+        The restraints holding helices and rigid groups, if any.
     coordinates : torch.Tensor
         Bead positions in Angstroms, shape (batch, n, 3).
     frame_index : torch.Tensor
@@ -480,10 +560,10 @@ def _energies_with_helices(
         Energy in kJ/mol for each term in ENERGY_TERMS, each of shape (batch,).
     """
     energies = forcefield.energy(coordinates, restraints, frame_index)
-    if helix_restraints is not None:
-        helix_energy = helix_restraints.energy(coordinates)
-        energies["restraint"] = energies["restraint"] + helix_energy
-        energies["total"] = energies["total"] + helix_energy
+    if group_restraints is not None:
+        group_energy = group_restraints.energy(coordinates)
+        energies["restraint"] = energies["restraint"] + group_energy
+        energies["total"] = energies["total"] + group_energy
     return energies
 
 
@@ -533,6 +613,8 @@ def relax_conformations(
     compile_forces: bool = False,
     helical_regions: Sequence[tuple[int, int]] | None = None,
     helix_force_constant: float = DEFAULT_HELIX_FORCE_CONSTANT,
+    rigid_groups: Sequence[RigidGroup] | None = None,
+    rigid_group_force_constant: float = DEFAULT_GROUP_FORCE_CONSTANT,
 ) -> RelaxationResult:
     """
     Relax conformations with Mpipi-GG while holding their global shape.
@@ -561,6 +643,16 @@ def relax_conformations(
     right-handed helix from a left-handed one, so the regions must already be
     right-handed helices in the input; starling.structure.helix.build_helices
     makes them so.
+
+    Residues listed in rigid_groups (folded domains with known coordinates)
+    are held in the same way, at the distances of those coordinates. With
+    rigid groups the restraints on global shape act only within each
+    disordered region: a tail, a linker between two domains or a loop
+    inside one keeps its own shape, while where it sits relative to the
+    domains, and to the other disordered regions, is left to the bonds and
+    the force field. Those distances start where the input coordinates put
+    them and change only as far as closing the chain and removing overlaps
+    needs.
 
     Minimization and thermalization use float32 forces, accumulation, and
     state on every device. CUDA FIRE and thermalization share one reusable Triton kernel
@@ -666,6 +758,20 @@ def relax_conformations(
         five times the force constant of an Mpipi-GG bond (401.5). Only used
         with helical_regions.
 
+    rigid_groups : sequence of RigidGroup, optional
+        EXPERIMENTAL (see starling.inference.constraints.StructureConstraint).
+        Groups of residues (folded domains) held at the distances of their
+        known coordinates; see starling.structure.rigid_groups. The groups
+        must already be in place, with the right handedness, in coordinates
+        (see starling.structure.rigid_groups.build_rigid_groups). Default
+        None (no rigid groups).
+
+    rigid_group_force_constant : float, optional
+        Stiffness holding each rigid-group residue in place in
+        kJ mol^-1 A^-2, shared out across its restraint partners in the
+        group. Default is five times the force constant of an Mpipi-GG bond
+        (401.5). Only used with rigid_groups.
+
     Returns
     -------
     RelaxationResult
@@ -676,8 +782,9 @@ def relax_conformations(
     ------
     ValueError
         If the coordinates or reference maps do not match the sequence, or
-        contain non-finite values, a setting is out of range, or a helical
-        region does not fit the sequence.
+        contain non-finite values, a setting is out of range, a helical
+        region or rigid group does not fit the sequence, or a residue is in
+        both a helical region and a rigid group.
     """
     if isinstance(batch_size, bool) or not isinstance(batch_size, Integral) or batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
@@ -688,16 +795,21 @@ def relax_conformations(
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"{name} must be finite and positive, got {value}")
 
-    # residues of the same helix do not feel each other's Mpipi-GG non-bonded
-    # terms; the helix restraints set their distances instead
     regions = buildable_helical_regions(helical_regions or (), len(sequence))
+    groups = validate_rigid_groups(rigid_groups or (), len(sequence))
 
+    index_groups, group_references, group_force_constants = _restrained_groups(
+        regions, helix_force_constant, groups, rigid_group_force_constant, len(sequence)
+    )
+
+    # residues of the same helix or rigid group do not feel each other's
+    # Mpipi-GG non-bonded terms; the group restraints set their distances instead
     forcefield = MpipiGG(
         sequence,
         ionic_strength=ionic_strength,
         device=device,
         dtype=torch.float32,
-        excluded_pairs=helix_excluded_pairs(regions, len(sequence)) if regions else None,
+        excluded_pairs=group_excluded_pairs(index_groups, len(sequence)) if index_groups else None,
     )
     n = forcefield.n_residues
 
@@ -707,21 +819,32 @@ def relax_conformations(
     ref_array = None if reference_distances is None else _as_reference_array(reference_distances, n_frames, n)
 
     device_t, dtype = forcefield.device, forcefield.dtype
-    helix_restraints: HelixRestraints | None = None
-    if regions:
-        helix_restraints = HelixRestraints(
-            regions, n, force_constant=helix_force_constant, device=device_t, dtype=dtype
+    group_restraints: GroupRestraints | None = None
+    if index_groups:
+        group_restraints = GroupRestraints(
+            index_groups, group_references, n, group_force_constants, device=device_t, dtype=dtype
         )
         if ref_array is not None:
-            # hold each helix to ideal helix distances, not to its region of the map
-            ref_array = _impose_helices_on_reference(ref_array, helix_restraints)
+            # hold each helix and rigid group to its own distances, not to its block of the map
+            ref_array = _impose_groups_on_reference(ref_array, group_restraints)
+
+    # With rigid groups the global-shape restraints act only within each
+    # disordered region. The sampled distances between a disordered residue
+    # and a folded domain were made for the approximate domain in the map, and
+    # cannot all hold at once against the exact one: with ubiquitin (PDB 1UBQ)
+    # between two disordered tails, holding them left the bond joining a tail
+    # to the domain more than 1 A too long in 13 of 32 conformations, against
+    # none when only the pairs within each tail were held.
+    pair_mask = _same_disordered_region(groups, n) if groups else None
     if not isinstance(compile_forces, bool):
         raise TypeError("compile_forces must be a bool")
     if compile_forces and device_t.type != "cuda":
         raise ValueError("compile_forces requires a CUDA device")
     compilation_available = compile_forces
     compiled_batches = 0
-    fusion_available = device_t.type == "cuda" and not compile_forces
+    # the fused CUDA kernel restrains every pair min_separation or more apart,
+    # so it cannot be used when a pair mask leaves some of them out
+    fusion_available = device_t.type == "cuda" and not compile_forces and pair_mask is None
     fused_batches = 0
     fused_fire_batches = 0
     sigma = torch.as_tensor(forcefield.parameters.sigma, dtype=dtype, device=device_t)
@@ -761,13 +884,14 @@ def relax_conformations(
             reference_floor=reference_floor,
             device=device_t,
             dtype=dtype,
+            pair_mask=pair_mask,
         )
         batch_index = torch.arange(stop - start, device=device_t)
 
         def force_function(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
             return forcefield.evaluate(x, restraints, index).forces
 
-        e_before = _energies_with_helices(forcefield, restraints, helix_restraints, x0, batch_index)
+        e_before = _energies_with_groups(forcefield, restraints, group_restraints, x0, batch_index)
         before_chunks.append(_geometry_diagnostics(x0, reference, sigma, min_separation, clash_fraction))
 
         fire_force_function: ForceFunction = force_function
@@ -780,8 +904,8 @@ def relax_conformations(
                 fire_force_function = fused_force
                 fused_force_used = True
                 fused_fire_batches += 1
-        if helix_restraints is not None:
-            fire_force_function = _with_helix_forces(fire_force_function, helix_restraints)
+        if group_restraints is not None:
+            fire_force_function = _with_group_forces(fire_force_function, group_restraints)
         fire = fire_minimize(
             x0,
             fire_force_function,
@@ -819,7 +943,7 @@ def relax_conformations(
             generator=generator,
         )
 
-        e_after = _energies_with_helices(forcefield, restraints, helix_restraints, x_final, batch_index)
+        e_after = _energies_with_groups(forcefield, restraints, group_restraints, x_final, batch_index)
         after_chunks.append(_geometry_diagnostics(x_final, reference, sigma, min_separation, clash_fraction))
 
         relaxed[start:stop] = x_final.cpu().numpy()
@@ -866,6 +990,9 @@ def relax_conformations(
             "minimization_dtype": str(dtype).removeprefix("torch."),
             "helical_regions": [list(region) for region in regions],
             "helix_force_constant": float(helix_force_constant),
+            "n_rigid_groups": len(groups),
+            "rigid_group_residues": int(sum(len(group) for group in groups)),
+            "rigid_group_force_constant": float(rigid_group_force_constant),
         },
     )
 

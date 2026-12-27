@@ -1,0 +1,61 @@
+REMARK   C-alpha atoms of protein G B1 domain (GB1), PDB entry 2GB1, model 1.
+REMARK   Gronenborn et al. (1991) Science 253, 657-661. Used as a small folded
+REMARK   domain by starling/tests/test_structure_constraint.py.
+ATOM      2  CA  MET A   1     -13.296   0.028   3.924  1.00  0.43           C
+ATOM     21  CA  THR A   2      -9.669  -0.447   4.998  1.00  0.19           C
+ATOM     35  CA  TYR A   3      -7.173  -2.314   2.811  1.00  0.08           C
+ATOM     56  CA  LYS A   4      -3.922  -3.881   4.044  1.00  0.10           C
+ATOM     78  CA  LEU A   5      -0.651  -2.752   2.466  1.00  0.11           C
+ATOM     97  CA  ILE A   6       2.338  -5.105   2.255  1.00  0.13           C
+ATOM    116  CA  LEU A   7       5.682  -3.321   1.900  1.00  0.12           C
+ATOM    135  CA  ASN A   8       8.137  -5.541   0.030  1.00  0.11           C
+ATOM    149  CA  GLY A   9      10.920  -2.963   0.070  1.00  0.18           C
+ATOM    156  CA  LYS A  10      14.315  -4.474  -0.703  1.00  0.30           C
+ATOM    178  CA  THR A  11      16.093  -3.026   2.321  1.00  0.53           C
+ATOM    192  CA  LEU A  12      12.799  -2.608   4.198  1.00  0.30           C
+ATOM    211  CA  LYS A  13       9.579  -4.606   4.659  1.00  0.18           C
+ATOM    233  CA  GLY A  14       6.374  -3.757   6.521  1.00  0.24           C
+ATOM    240  CA  GLU A  15       2.583  -3.604   6.342  1.00  0.18           C
+ATOM    255  CA  THR A  16      -0.108  -1.143   7.430  1.00  0.17           C
+ATOM    269  CA  THR A  17      -3.848  -0.651   6.886  1.00  0.14           C
+ATOM    283  CA  THR A  18      -5.350   2.653   5.692  1.00  0.16           C
+ATOM    297  CA  GLU A  19      -8.945   3.892   5.458  1.00  0.19           C
+ATOM    312  CA  ALA A  20     -10.035   4.811   1.920  1.00  0.24           C
+ATOM    322  CA  VAL A  21     -13.437   5.248   0.258  1.00  0.33           C
+ATOM    338  CA  ASP A  22     -12.201   3.975  -3.121  1.00  0.24           C
+ATOM    350  CA  ALA A  23      -9.237   2.226  -4.777  1.00  0.18           C
+ATOM    360  CA  ALA A  24      -7.956   5.461  -6.338  1.00  0.24           C
+ATOM    370  CA  THR A  25      -7.460   7.449  -3.135  1.00  0.21           C
+ATOM    384  CA  ALA A  26      -6.080   4.229  -1.648  1.00  0.12           C
+ATOM    394  CA  GLU A  27      -3.260   4.204  -4.207  1.00  0.17           C
+ATOM    409  CA  LYS A  28      -2.011   7.699  -3.277  1.00  0.21           C
+ATOM    431  CA  VAL A  29      -2.843   7.366   0.433  1.00  0.18           C
+ATOM    447  CA  PHE A  30      -0.555   4.359   0.858  1.00  0.09           C
+ATOM    467  CA  LYS A  31       1.993   5.797  -1.574  1.00  0.12           C
+ATOM    489  CA  GLN A  32       2.188   8.829   0.712  1.00  0.16           C
+ATOM    506  CA  TYR A  33       3.147   6.462   3.535  1.00  0.15           C
+ATOM    527  CA  ALA A  34       5.735   4.444   1.604  1.00  0.18           C
+ATOM    537  CA  ASN A  35       7.291   7.781   0.621  1.00  0.25           C
+ATOM    551  CA  ASP A  36       8.013   8.481   4.295  1.00  0.30           C
+ATOM    563  CA  ASN A  37      10.155   5.328   4.045  1.00  0.40           C
+ATOM    577  CA  GLY A  38      11.601   5.491   0.523  1.00  0.38           C
+ATOM    584  CA  VAL A  39       9.672   2.625  -1.112  1.00  0.22           C
+ATOM    600  CA  ASP A  40       8.480   3.669  -4.587  1.00  0.29           C
+ATOM    612  CA  GLY A  41       8.449   1.498  -7.716  1.00  0.22           C
+ATOM    619  CA  GLU A  42       5.817  -1.093  -8.656  1.00  0.15           C
+ATOM    634  CA  TRP A  43       2.365  -1.045  -7.038  1.00  0.11           C
+ATOM    658  CA  THR A  44      -0.167  -3.897  -6.929  1.00  0.10           C
+ATOM    672  CA  TYR A  45      -3.762  -4.276  -5.696  1.00  0.09           C
+ATOM    693  CA  ASP A  46      -5.366  -7.437  -4.268  1.00  0.12           C
+ATOM    705  CA  ASP A  47      -9.109  -6.810  -4.634  1.00  0.20           C
+ATOM    717  CA  ALA A  48      -9.462 -10.504  -3.768  1.00  0.23           C
+ATOM    727  CA  THR A  49      -8.885  -9.951  -0.032  1.00  0.21           C
+ATOM    741  CA  LYS A  50      -8.673  -6.154   0.203  1.00  0.14           C
+ATOM    763  CA  THR A  51      -4.889  -6.162   0.598  1.00  0.11           C
+ATOM    777  CA  PHE A  52      -2.612  -3.587  -1.056  1.00  0.07           C
+ATOM    797  CA  THR A  53       0.960  -4.492  -1.948  1.00  0.08           C
+ATOM    811  CA  VAL A  54       3.999  -2.641  -3.279  1.00  0.10           C
+ATOM    827  CA  THR A  55       7.534  -3.776  -4.109  1.00  0.14           C
+ATOM    841  CA  GLU A  56      10.556  -1.553  -4.826  1.00  0.15           C
+TER
+END

@@ -789,6 +789,7 @@ from starling.inference.constraints import (
     RgConstraint,
     ReConstraint,
     HelicityConstraint,
+    StructureConstraint,
     BondConstraint,
     StericClashConstraint,
     MultiConstraint,
@@ -820,6 +821,61 @@ ensemble = generate(sequence, constraint=constraint, return_structures=True, ret
 ```
 
 STARLING's distance maps cannot hold the local geometry of an α-helix (the VAE was trained on simulations without helices), so this constraint works in two places. In the distance maps, guidance gives the region the length and thickness of a helix. In the 3D structures (`return_structures=True`), the region is rebuilt as an ideal right-handed α-helix and held there during relaxation. Structures built later from the maps alone (`Ensemble.build_ensemble_trajectory()`, `starling2pdb`, `starling2xtc`) have no helix. Regions shorter than four residues are guided but not built in 3D.
+
+The constraint makes the region a helix in every conformation it's applied to. For a helix that's there in, say, 20% of the conformations, set `fraction_of_conformers`:
+
+```python
+# the first 20 of the 100 conformations have the helix; the other 80 are generated without the constraint
+constraint = HelicityConstraint(resid_start=30, resid_end=50, fraction_of_conformers=0.2)
+ensemble = generate(sequence, conformations=100, constraint=constraint, return_structures=True, return_single_ensemble=True)
+```
+
+Each conformation has the whole helix or none of it.
+
+#### `StructureConstraint` — a folded domain from a PDB file, with disordered regions around it (experimental)
+
+> **Experimental.** The folded domain is held just as it is in the PDB file, but how the disordered regions interact with it hasn't been validated. STARLING was trained on disordered proteins alone, so attraction between a disordered region and a folded domain is likely under-represented. Check an ensemble against something you trust before relying on it, and expect the way this is called to change.
+
+```python
+# ubiquitin (PDB 1UBQ) with a disordered tail at each end
+constraint = StructureConstraint.from_pdb(
+    "1ubq.pdb",
+    n_terminal="MSDNGSEQKPSGRDEGSSPKTEESGSGNQAPS",
+    c_terminal="GSPEKSSGDRTQEGSNKPAAPSGESGDKNQSGSEPRTSEG",
+)
+
+# constraint.sequence is the full sequence (tail + ubiquitin + tail); the folded
+# domain itself is built in the 3D structures, so ask for them
+ensemble = generate(constraint.sequence, constraint=constraint, return_structures=True, return_single_ensemble=True)
+```
+
+The chain in the PDB file (its C-alpha atoms) is held in the shape it has there, and STARLING generates the disordered residues you add around it: tails (`n_terminal`, `c_terminal`) and loops (`loops={9: "GSGSEGKPSD"}` puts a loop after residue 9, numbered as in the PDB file). By default the whole chain is one rigid body; `domains=[(1, 59), (81, 164)]` holds each domain rigid on its own and treats the rest of the chain as disordered. As with `HelicityConstraint`, the distance maps can only hold a folded domain approximately (to 2-3 Å), so guidance gives the domain's region about the right size and shape in the maps and the exact domain is put into the 3D structures (`return_structures=True`), where it is held rigid while the disordered residues relax around it. The constraint can only be used with its own sequence, and runs four gradient iterations per step, which makes it the slowest constraint.
+
+Some other ways to set one up (each is then passed to `generate()` with `constraint.sequence`, as above):
+
+```python
+# a tail at one end only
+constraint = StructureConstraint.from_pdb("1ubq.pdb", c_terminal="GSPEKSSGDRTQEGSNKPAAPSGESGDKNQSGSEPRTSEG")
+
+# a disordered loop between residues 9 and 10 (PDB numbering)
+constraint = StructureConstraint.from_pdb("1ubq.pdb", loops={9: "GSGSEGKPSDGSRNQESGAPTSG"})
+
+# T4 lysozyme (PDB 2LZM) as two rigid domains; residues 60-80 become a disordered linker
+constraint = StructureConstraint.from_pdb("2lzm.pdb", domains=[(1, 59), (81, 164)])
+
+# quicker: a quarter of the guidance, and the same folded domain in the 3D structures
+constraint = StructureConstraint.from_pdb("1ubq.pdb", c_terminal="GSPEKSSGDRTQEGSNKPAAPSGESGDKNQSGSEPRTSEG", iterations=2, guidance_start=0.5)
+
+# with another constraint: a helix in the tail (0-based positions in the full sequence)
+ensemble = generate(
+    constraint.sequence,
+    constraint=[constraint, HelicityConstraint(resid_start=86, resid_end=106)],
+    return_structures=True,
+    return_single_ensemble=True,
+)
+```
+
+To build a constraint from coordinates you already have (two copies of a domain, or domains from different files), see the constraints page of the documentation.
 
 #### `BondConstraint` — maintain consecutive residue spacing
 ```python
@@ -859,7 +915,29 @@ The individual constraints accept the following keyword arguments (`MultiConstra
 | `schedule` | str or None | `'cosine'` | How guidance strength changes during denoising: `'cosine'`, `'bell_shaped'`, `'linear'`, or `None` for a constant weight |
 | `guidance_start` | float | 0.0 (0.5 for `HelicityConstraint`) | When to start applying the constraint (0.0 = start of denoising) |
 | `guidance_end` | float | 1.0 | When to stop applying the constraint (1.0 = end of denoising) |
-| `iterations` | int | 1 (4 for `HelicityConstraint`) | Gradient iterations per guided step; more hold a constraint the model resists more tightly, at proportionally more cost |
+| `fraction_of_conformers` | float | 1.0 | Fraction of the conformations the constraint is applied to (0 to 1). With 0.2 and 100 conformations, the first 20 are generated with the constraint and the other 80 without it |
+| `iterations` | int | 1 (4 for `HelicityConstraint` and `StructureConstraint`) | Gradient iterations per guided step; more hold a constraint the model resists more tightly, at proportionally more cost |
+
+What a constraint costs is set by how many gradient evaluations it runs (each one decodes the model's current estimate into distance maps and works back to the gradient of the loss): the number of guided steps times `iterations`. With the default 30-step DDIM sampler, which takes 31 denoising steps:
+
+| Constraint | Guided steps | Iterations per step | Gradient evaluations |
+|---|---|---|---|
+| `DistanceConstraint`, `RgConstraint`, `ReConstraint`, `BondConstraint`, `StericClashConstraint` | 31 | 1 | 31 |
+| `HelicityConstraint` | 16 | 4 | 64 |
+| `StructureConstraint` | 31 | 4 | 124 |
+
+A size or a distance is something the model is happy to make, so one iteration per step is enough. A helix or a folded domain is not something it was trained on, and it takes most of a correction back out at the next step, so those run four; a helix is only guided over the second half of sampling, where local structure is settled, and a folded domain from the start. Constraints in a list share their gradient evaluations (each step runs as many iterations as the most demanding active constraint asks for), so adding an `RgConstraint` to a `StructureConstraint` costs nothing extra.
+
+Every constraint takes `fraction_of_conformers`. The constrained conformations come first in the ensemble, the count is exact (rounded to the nearest whole conformation), and a constraint only costs what it guides. In a list each constraint keeps its own fraction, and each is applied to the first so-many conformations, so the constrained sets are nested. With a `HelicityConstraint` at 0.6, an `RgConstraint` at 0.5 and an `ReConstraint` at 0.3, 100 conformations come out as:
+
+| Conformations | How many | Helix (0.6) | Rg (0.5) | Re (0.3) |
+|---|---|---|---|---|
+| 0 to 29 | 30 | yes | yes | yes |
+| 30 to 49 | 20 | yes | yes | - |
+| 50 to 59 | 10 | yes | - | - |
+| 60 to 99 | 40 | - | - | - |
+
+Each constraint gets exactly its own fraction, and the overlaps are as large as they can be: every conformation with the Re target also has the Rg target and the helix. That's not the same as picking conformations independently (which would put the helix and the Rg target together in about 30 conformations, not 50). For constraints on different conformations, generate the parts separately and join them; the constraints page of the documentation shows how.
 
 Guidance strength does not depend on the batch size: each conformation is guided by the gradient of its own loss, calibrated so that existing settings behave as they did at the default batch size of 100. At each step the loss is evaluated on the sampler's estimate of the clean (denoised) latents, and a step never goes past the constraint's target, so a large `constraint_weight` or `force_constant` tightens a constraint rather than overshooting it.
 

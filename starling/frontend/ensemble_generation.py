@@ -436,7 +436,15 @@ def generate(
         and the constraints' own ``schedule`` settings are ignored; build a
         MultiConstraint yourself to choose its schedule. Anything else raises
         :class:`TypeError` before any models are loaded. Not supported by the
-        ``'dpmpp'`` sampler.
+        ``'dpmpp'`` sampler. A
+        :class:`~starling.inference.constraints.StructureConstraint` (a folded
+        domain from a PDB file, with disordered regions generated around it)
+        can only be used with its own sequence, ``constraint.sequence``, and
+        builds the domain into the 3D structures when ``return_structures``
+        is True. It is experimental (see its docstring). A constraint made
+        with ``fraction_of_conformers`` below 1 is applied to the first
+        ``fraction_of_conformers * conformations`` conformers only, and
+        the rest are generated without it.
     remove_errors : bool, default=False
         When ``True``, conformers with physically impossible inter-residue
         distances are discarded and replaced with freshly generated ones, so

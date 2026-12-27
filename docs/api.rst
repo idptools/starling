@@ -30,6 +30,8 @@ weighted Torch SMACOF on CPU, CUDA, or MPS.
    structure.bme_utils
    structure.coordinates
    structure.helix
+   structure.rigid_groups
+   structure.template
    structure.weighted_stress
 
 Structure Relaxation (Mpipi-GG)
@@ -50,6 +52,7 @@ to relax the structures of an ensemble you have loaded or built yourself.
    minimizer.relax
    minimizer.forcefield
    minimizer.restraints
+   minimizer.group_restraints
    minimizer.helix_restraints
    minimizer.fire
    minimizer.langevin

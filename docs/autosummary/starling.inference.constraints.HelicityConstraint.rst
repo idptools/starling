@@ -25,6 +25,8 @@ starling.inference.constraints.HelicityConstraint
       ~HelicityConstraint.guide
       ~HelicityConstraint.helical_regions
       ~HelicityConstraint.initialize
+      ~HelicityConstraint.required_sequence
+      ~HelicityConstraint.rigid_groups
       ~HelicityConstraint.should_apply_guidance
    
    

@@ -1,4 +1,4 @@
-starling.inference.constraints
+﻿starling.inference.constraints
 ==============================
 
 .. automodule:: starling.inference.constraints
@@ -29,6 +29,7 @@ starling.inference.constraints
       ReConstraint
       RgConstraint
       StericClashConstraint
+      StructureConstraint
    
    
 

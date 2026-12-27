@@ -63,6 +63,10 @@ class DistanceRestraints:
     pair_force_constant : float
         Force constant applied to each restrained pair in kJ mol^-1 A^-2.
 
+    has_pair_mask : bool
+        True if the restraints were set up with a pair_mask, so that not
+        every pair min_separation or more apart is restrained.
+
     n_restrained_pairs : int
         Number of unique residue pairs that are restrained.
     """
@@ -77,6 +81,7 @@ class DistanceRestraints:
         reference_floor: float = DEFAULT_REFERENCE_FLOOR,
         device: str | torch.device = "cpu",
         dtype: torch.dtype = torch.float64,
+        pair_mask: npt.ArrayLike | None = None,
     ) -> None:
         """
         Set up restraints for a set of conformations.
@@ -119,11 +124,19 @@ class DistanceRestraints:
         dtype : torch.dtype, optional
             Floating point type. Default torch.float64.
 
+        pair_mask : array-like, optional
+            Boolean array of shape (n, n), True for the pairs that may be
+            restrained. A pair is then restrained only if it is also at
+            least min_separation apart in sequence, and the stiffness per
+            pair is normalised by the mean number of partners of the beads
+            that have any. Default None (every pair may be restrained).
+
         Raises
         ------
         ValueError
-            If the reference maps are not square, sigma does not match them,
-            or any setting is out of range.
+            If the reference maps are not square, sigma or pair_mask do not
+            match them, pair_mask is not symmetric, or any setting is out of
+            range.
         """
         if (
             isinstance(min_separation, bool)
@@ -161,6 +174,21 @@ class DistanceRestraints:
         mask = separation >= min_separation
         partners_per_bead = mask.sum(axis=1)
         mean_partners = float(partners_per_bead.mean()) if n > 0 else 0.0
+
+        self.has_pair_mask: bool = pair_mask is not None
+        if pair_mask is not None:
+            allowed = np.asarray(pair_mask)
+            if allowed.shape != (n, n) or allowed.dtype != bool:
+                raise ValueError(f"pair_mask must be a boolean array of shape ({n}, {n})")
+            if not np.array_equal(allowed, allowed.T):
+                raise ValueError("pair_mask must be symmetric")
+            mask = mask & allowed
+            # beads the mask leaves without partners are not restrained at all,
+            # so they are left out of the normalisation: force_constant stays the
+            # stiffness holding a restrained bead in place
+            partners_per_bead = mask.sum(axis=1)
+            restrained = partners_per_bead > 0
+            mean_partners = float(partners_per_bead[restrained].mean()) if restrained.any() else 0.0
 
         self.min_separation: int = int(min_separation)
         self.tolerance: float = float(tolerance)

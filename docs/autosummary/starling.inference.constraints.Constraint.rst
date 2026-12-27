@@ -25,6 +25,8 @@ starling.inference.constraints.Constraint
       ~Constraint.guide
       ~Constraint.helical_regions
       ~Constraint.initialize
+      ~Constraint.required_sequence
+      ~Constraint.rigid_groups
       ~Constraint.should_apply_guidance
    
    

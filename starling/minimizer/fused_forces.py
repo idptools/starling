@@ -84,6 +84,8 @@ def fused_forces(forcefield: MpipiGG, restraints: DistanceRestraints) -> ForceFu
         raise ValueError("Fused forces require uniform Mpipi-GG exponents")
     if forcefield._two_mu != 4.0 or forcefield._two_nu != 2.0 or forcefield._cutoff_power != 81.0:
         raise ValueError("Fused forces require Mpipi-GG mu=2, nu=1")
+    if restraints.has_pair_mask:
+        raise ValueError("Fused forces restrain every pair min_separation or more apart, so cannot honour a pair mask")
     parameters = tuple(
         t.contiguous()
         for t in (

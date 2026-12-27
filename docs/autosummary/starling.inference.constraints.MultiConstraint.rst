@@ -25,6 +25,8 @@ starling.inference.constraints.MultiConstraint
       ~MultiConstraint.guide
       ~MultiConstraint.helical_regions
       ~MultiConstraint.initialize
+      ~MultiConstraint.required_sequence
+      ~MultiConstraint.rigid_groups
       ~MultiConstraint.should_apply_guidance
    
    

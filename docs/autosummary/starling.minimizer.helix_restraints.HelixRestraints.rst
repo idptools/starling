@@ -1,4 +1,4 @@
-starling.minimizer.helix\_restraints.HelixRestraints
+﻿starling.minimizer.helix\_restraints.HelixRestraints
 ====================================================
 
 .. currentmodule:: starling.minimizer.helix_restraints
@@ -17,6 +17,7 @@ starling.minimizer.helix\_restraints.HelixRestraints
    
       ~HelixRestraints.__init__
       ~HelixRestraints.energy
+      ~HelixRestraints.excluded_pairs
       ~HelixRestraints.forces
       ~HelixRestraints.impose_on_reference
    

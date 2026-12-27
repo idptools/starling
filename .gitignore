@@ -25,3 +25,9 @@ docs/_build/
 docs/tmp/
 
 randomness.md
+
+# what the demo scripts write: each one writes into an output/ directory next to itself
+demos/**/output/
+
+# the comparison of StructureConstraint with simulations stays local until it is written up
+demos/structure_constraint/simulation_comparison/
