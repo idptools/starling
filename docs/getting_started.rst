@@ -38,16 +38,15 @@ ensembles.
 	 starling MQDRVKRPMNAFIVWSRDQRRKMALENPRMRNSEISKQLGYQWKMLTEAEKWPFFQEAQKLQAMHREKYPNYKYRPRRKAKMLPK \
 			 -c 100 \
 			 --outname example_ensemble \
-			 --output_directory results \
-			 -r
+			 --output_directory results
 
 Key flags:
 
 * ``-c``/``--conformations`` – number of structures to sample (default 400)
 * ``--ionic_strength`` – ionic strength in mM (default 150; STARLING was trained at 20, 150 and 300 mM)
-* ``-r``/``--return_structures`` – Flag which, if provided, means STARLING returns 3D coordinates alongside distance maps as a .pdb file (single topology file) and a .xtc file (compressed trajectory format). These structures are relaxed with the Mpipi-GG force field by default; add ``--no-relax`` to skip this.
+* ``--no-structures`` – skip the 3D structures. By default (from STARLING 3.0.0) STARLING writes 3D coordinates alongside the distance maps, as a .pdb file (single topology file) and a .xtc file (compressed trajectory format). These structures are relaxed with the Mpipi-GG force field; add ``--no-relax`` to skip that. ``-r``/``--return_structures``, which used to switch the structures on, is still accepted and changes nothing.
 
-The CLI writes ``.starling`` archives and (if ``-r`` is provided) PDB/XTC files into the
+The CLI writes ``.starling`` archives and (unless ``--no-structures`` is given) PDB/XTC files into the
 selected output directory, which must already exist. A more detailed walkthrough lives in
 :doc:`usage/cli`.
 
@@ -61,13 +60,28 @@ The Python interface mirrors the CLI and exposes richer programmatic control.
 	 from starling import generate, load_ensemble
 
 	 sequence = "MQDRVKRPMNAFIVWSRDQRRKMALENPRMRNSEISKQLGYQWKMLTEAEKWPFFQEAQKLQAMHREKYPNYKYRPRRKAKMLPK"
+	 # the ensemble comes with 3D structures, which are the output to use
+	 # (return_structures=False skips them)
 	 ensemble = generate(sequence, conformations=100, ionic_strength=150, return_single_ensemble=True)
 
-	 mean_rg = ensemble.radius_of_gyration(return_mean=True)
+	 # radius of gyration of every conformation, worked out from the structures
+	 mean_rg = ensemble.trajectory.get_radius_of_gyration().mean()
 	 print(f"Mean Rg: {mean_rg:.2f} Å")
 
+	 # the .starling file keeps the structures
 	 ensemble.save("example_ensemble")
 	 reloaded = load_ensemble("example_ensemble.starling")
+
+.. important::
+
+   From STARLING 3.0.0, the 3D structures are the output to trust. They're
+   refined as they're built, which makes them more accurate than the distance
+   maps they come from, so STARLING now makes them by default. Analyse them
+   rather than the maps; :ref:`use-the-structures` explains why and how.
+
+Coming from STARLING 2.0.2? ``generate(sequence, return_structures=False)`` or
+``starling <sequence> --no-structures`` gives you distance maps only, as 2.0.2
+did by default, and :ref:`matching-2-0-2` covers everything else that changed.
 
 The :doc:`usage/ensemble_generation` page explains batching, GPU control,
 and performance tuning. :doc:`usage/ensemble` covers the analysis helpers

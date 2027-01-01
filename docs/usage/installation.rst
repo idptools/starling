@@ -253,12 +253,13 @@ directory to retrieve them:
       -c 200 \
       --ionic_strength 150
 
-    # With 3D structures (PDB + XTC), relaxed with Mpipi-GG by default
+    # Distance maps only, without the 3D structures (PDB + XTC) that are
+    # otherwise made by default and relaxed with Mpipi-GG
     docker run --rm --gpus all \
       -v $(pwd)/output:/work \
       starling MQDRVKRPMNAFIVWSRDQRRKMALENPRMRNSEISKQLGYQWKMLTEK \
       -c 200 \
-      --return_structures \
+      --no-structures \
       --ionic_strength 150
 
     # From a FASTA file
@@ -267,7 +268,6 @@ directory to retrieve them:
       -v $(pwd)/output:/work \
       starling /input/sequences.fasta \
       -c 500 \
-      --return_structures \
       --output_directory /work
 
 Conversion utilities

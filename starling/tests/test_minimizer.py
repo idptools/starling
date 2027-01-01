@@ -797,7 +797,7 @@ def test_thermalization_is_reproducible_with_a_seed(device):
 def test_generate_rejects_unknown_relaxation_modes(relax):
     from starling.frontend.ensemble_generation import generate
 
-    with pytest.raises(ValueError, match="relax must be 'standard', 'fast', True"):
+    with pytest.raises(ValueError, match="relax must be 'fast', 'full', True"):
         generate(SEQ, relax=relax, output_directory=".")
 
 
@@ -806,14 +806,14 @@ def test_generate_relaxes_by_default():
 
     from starling.frontend.ensemble_generation import generate
 
-    assert inspect.signature(generate).parameters["relax"].default == "standard"
+    assert inspect.signature(generate).parameters["relax"].default == "fast"
 
 
 @pytest.mark.parametrize(
-    "relax,expected_mode", [("standard", "standard"), ("fast", "fast"), (True, "standard"), (False, False)]
+    "relax,expected_mode", [("full", "full"), ("fast", "fast"), (True, "fast"), (False, False)]
 )
 def test_generate_passes_the_relaxation_mode_to_the_backend(monkeypatch, relax, expected_mode):
-    """True is shorthand for "standard", so code written before "fast" existed keeps working."""
+    """True is shorthand for the default mode, "fast"."""
     from starling.frontend import ensemble_generation as frontend
 
     seen = {}
@@ -931,9 +931,9 @@ def test_cli_exposes_relax_flag():
 
 def test_cli_relax_requires_return_structures(tmp_path):
     # this fails in the argument checks, before any model is loaded
-    result = _run_cli(SEQ, "--relax", "-o", str(tmp_path))
+    result = _run_cli(SEQ, "--relax", "--no-structures", "-o", str(tmp_path))
     assert result.returncode == 1
-    assert "requires -r/--return_structures" in result.stderr
+    assert "cannot be used with --no-structures" in result.stderr
     assert list(tmp_path.iterdir()) == []
 
 
@@ -958,7 +958,7 @@ def test_relax_coordinates_converts_angstrom_inputs_to_nanometre_outputs():
     assert bonds.mean() == pytest.approx(BOND_LENGTH / 10.0, abs=0.02)
 
 
-@pytest.mark.parametrize("relax", ["standard", "fast"])
+@pytest.mark.parametrize("relax", ["full", "fast"])
 def test_error_filter_screens_the_relaxed_structures(monkeypatch, relax):
     """
     With relax on (in either mode), the 3D error screen must see the relaxed structures.
@@ -1017,7 +1017,7 @@ def test_error_filter_screens_the_relaxed_structures(monkeypatch, relax):
 
 @pytest.mark.slow
 @pytest.mark.requires_weights
-@pytest.mark.parametrize("relax", ["standard", "fast"])
+@pytest.mark.parametrize("relax", ["full", "fast"])
 def test_generate_relaxes_structures_end_to_end(relax):
     from starling import generate
 
@@ -1042,7 +1042,7 @@ def test_generate_relaxes_structures_end_to_end(relax):
 
 @pytest.mark.slow
 @pytest.mark.requires_weights
-@pytest.mark.parametrize("relax", ["standard", "fast"])
+@pytest.mark.parametrize("relax", ["full", "fast"])
 def test_seeded_generate_reproduces_relaxed_structures(relax):
     """With a seed, either relaxation mode returns exactly the same structures every time."""
     from starling import generate

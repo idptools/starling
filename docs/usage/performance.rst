@@ -155,9 +155,10 @@ thermalization steps. It is independent of
 :func:`starling.set_compilation_options`, and requires relaxation (``relax``
 not ``False``) and ``return_structures=True``.
 
-``relax="fast"`` (``--relax fast``) separately speeds up the reconstruction
-before relaxation, which is about 4x faster for long sequences, with relaxed
-ensembles that match the standard ones (see :ref:`relaxing-structures`).
+Relaxation uses the fast mode by default (``relax="fast"``), whose
+reconstruction before relaxation is about 4x faster for long sequences than
+that of ``relax="full"`` (``--relax full``), with relaxed ensembles that match
+(see :ref:`relaxing-structures`).
 
 .. code-block:: python
 

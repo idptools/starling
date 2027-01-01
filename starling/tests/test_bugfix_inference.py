@@ -413,6 +413,7 @@ def test_names_with_dots_are_saved_to_separate_files(stub_models, tmp_path):
     quiet_generate(
         {"NP_000537.3": "AAAA", "NP_000537.4": "CCCC"},
         conformations=2,
+        return_structures=False,
         output_directory=str(tmp_path),
         return_data=False,
     )
@@ -488,7 +489,7 @@ def test_verbose_summary_reports_the_steps_actually_run(stub_models, capsys):
 def test_verbose_summary_does_not_split_timing_when_filtering_errors(stub_models, monkeypatch, capsys):
     clean_maps = np.zeros((2, 4, 4), dtype=np.float32)
     monkeypatch.setattr(generation, "_generate_error_filtered_conformers", lambda *a, **k: (clean_maps, None, 0))
-    quiet_generate("AAAA", conformations=2, remove_errors=True, verbose=True)
+    quiet_generate("AAAA", conformations=2, return_structures=False, remove_errors=True, verbose=True)
     output = capsys.readouterr().out
     assert "Total time for sampling, structures and error filtering" in output
     assert "Total time for prediction" not in output
@@ -513,14 +514,15 @@ def _run_cli(monkeypatch, tmp_path, *arguments):
 @pytest.mark.parametrize(
     "arguments,expected_relax",
     [
-        (["-r"], "standard"),
-        (["-r", "--relax"], "standard"),
-        (["-r", "--relax", "standard"], "standard"),
+        (["-r"], "fast"),
+        (["-r", "--relax"], "fast"),
+        (["-r", "--relax", "full"], "full"),
         (["-r", "--relax", "fast"], "fast"),
         (["--relax", "fast", "-r"], "fast"),
         (["-r", "--no-relax"], False),
-        ([], False),
+        ([], "fast"),
         (["--no-relax"], False),
+        (["--no-structures"], False),
     ],
 )
 def test_cli_relaxes_structures_by_default(monkeypatch, tmp_path, arguments, expected_relax):
@@ -529,7 +531,7 @@ def test_cli_relaxes_structures_by_default(monkeypatch, tmp_path, arguments, exp
     assert relax == expected_relax
 
 
-@pytest.mark.parametrize("arguments", [["--relax"], ["--relax", "fast"]])
+@pytest.mark.parametrize("arguments", [["--no-structures", "--relax"], ["--no-structures", "--relax", "fast"]])
 def test_cli_explicit_relax_still_requires_structures(monkeypatch, tmp_path, arguments):
     with pytest.raises(SystemExit) as error:
         _run_cli(monkeypatch, tmp_path, *arguments)
@@ -542,7 +544,7 @@ def test_cli_rejects_unknown_relaxation_modes(monkeypatch, tmp_path):
     assert error.value.code == 2
 
 
-@pytest.mark.parametrize("arguments", [["--compile-forces", "-r", "--no-relax"], ["--compile-forces"]])
+@pytest.mark.parametrize("arguments", [["--compile-forces", "-r", "--no-relax"], ["--compile-forces", "--no-structures"]])
 def test_cli_compile_forces_requires_relaxed_structures(monkeypatch, tmp_path, arguments):
     with pytest.raises(SystemExit) as error:
         _run_cli(monkeypatch, tmp_path, *arguments)
@@ -552,7 +554,7 @@ def test_cli_compile_forces_requires_relaxed_structures(monkeypatch, tmp_path, a
 def test_cli_compile_forces_uses_the_default_relaxation(monkeypatch, tmp_path):
     seen = _run_cli(monkeypatch, tmp_path, "--compile-forces", "-r")
     assert seen["compile_forces"] is True
-    assert seen["relax"] == "standard"
+    assert seen["relax"] == "fast"
 
 
 def test_cli_ionic_strength_is_a_float(monkeypatch, tmp_path):

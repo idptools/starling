@@ -6,14 +6,13 @@ sequence in one or more output modes and reports conformers per minute:
 
 maps
     Distance maps only (return_structures=False).
-standard
-    Distance maps plus 3D structures from the standard MDS reconstruction,
-    relaxed (minimized and thermalized) with Mpipi-GG
-    (return_structures=True, relax="standard"; generate()'s default when
-    structures are requested).
 fast
     Distance maps plus 3D structures from the fast MDS reconstruction,
-    relaxed the same way (return_structures=True, relax="fast").
+    relaxed (minimized and thermalized) with Mpipi-GG
+    (return_structures=True, relax="fast"; generate()'s default).
+full
+    Distance maps plus 3D structures from the full MDS reconstruction,
+    relaxed the same way (return_structures=True, relax="full").
 
 For each mode we first make one untimed warm-up call, which loads the models
 (only the first mode run in a session pays for this) and sets up the
@@ -53,13 +52,13 @@ ALPHA_SYNUCLEIN: Final[str] = (
 # generate() keyword arguments for each mode, and how each is described
 MODES: Final[dict[str, dict[str, Any]]] = {
     "maps": {"return_structures": False},
-    "standard": {"return_structures": True, "relax": "standard"},
     "fast": {"return_structures": True, "relax": "fast"},
+    "full": {"return_structures": True, "relax": "full"},
 }
 MODE_LABELS: Final[dict[str, str]] = {
     "maps": "Distance maps only",
-    "standard": "Maps + standard MDS, relaxed",
     "fast": "Maps + fast MDS, relaxed",
+    "full": "Maps + full MDS, relaxed",
 }
 
 DEFAULT_REPEATS: Final[int] = 3

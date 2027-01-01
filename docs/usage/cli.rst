@@ -19,21 +19,32 @@ FASTA/TSV/``.seq.in`` file.
    starling my_sequences.fasta \
        -c 200 \
        --ionic_strength 150 \
-       --output_directory outputs \
-       -r
+       --output_directory outputs
 
 Key options:
 
 * ``-c`` / ``--conformations`` - number of conformers to sample (default 400)
-* ``-r``/``--return_structures`` – Flag which, if provided, means STARLING returns 3D coordinates alongside distance maps as a .pdb file (single topology file) and a .xtc file (compressed trajectory format). The structures are relaxed with Mpipi-GG by default (see below).
-* ``--relax [standard|fast]`` / ``--no-relax`` - relax the ``-r`` structures
-  with Mpipi-GG (``standard`` is the default whenever ``-r`` is given, and what
-  ``--relax`` alone means); ``--relax fast`` runs a shorter MDS step before
-  relaxing, and ``--no-relax`` keeps the raw reconstructed structures.
-  ``--relax`` without ``-r`` is an error
+* ``--no-structures`` - skip the 3D structures and write only the
+  ``.starling`` archive with the distance maps. By default (from STARLING
+  3.0.0) STARLING writes 3D coordinates alongside the distance maps, as a .pdb
+  file (single topology file) and a .xtc file (compressed trajectory format),
+  relaxed with Mpipi-GG (see below)
+* ``-r`` / ``--return_structures`` - generate the 3D structures. This is now
+  the default, so the flag changes nothing; it's kept so that existing
+  commands still run. It can't be combined with ``--no-structures``
+* ``--no-starling`` - don't write the ``.starling`` archive, only the
+  structure files, with the archive's metadata going into
+  ``starling_info.txt`` (see :ref:`structure-files-only`). It can't be
+  combined with ``--no-structures``
+* ``--relax [fast|full]`` / ``--no-relax`` - relax the structures
+  with Mpipi-GG (``fast`` is the default, and what
+  ``--relax`` alone means); ``--relax full`` runs the whole MDS
+  reconstruction before relaxing, which is slower, and ``--no-relax`` keeps
+  the raw reconstructed structures.
+  ``--relax`` with ``--no-structures`` is an error
 * ``--compile-forces`` - fuse the CUDA thermalization forces for faster
-  relaxation of large jobs (adds compilation time; needs ``-r``, relaxation and
-  a CUDA device)
+  relaxation of large jobs (adds compilation time; needs structures, relaxation
+  and a CUDA device)
 * ``--seed`` - random seed; the same seed reproduces the same ensembles on the
   same hardware and settings (default: unseeded)
 * ``--ionic_strength`` - ionic strength in mM (default 150; STARLING was
@@ -50,14 +61,55 @@ Key options:
 * ``--disable_progress_bar`` - hide both progress bars
 
 Outputs live under the requested directory: ``<name>.starling`` archives plus
-``<name>_STARLING.pdb`` and ``<name>_STARLING.xtc`` when ``--return_structures``
-is set. ``<name>`` is the full sequence name (dots included); names containing
+``<name>_STARLING.pdb`` and ``<name>_STARLING.xtc`` unless ``--no-structures``
+is given. ``<name>`` is the full sequence name (dots included); names containing
 ``/`` are rejected before sampling starts.
+
+.. _structure-files-only:
+
+Structure files only
+~~~~~~~~~~~~~~~~~~~~
+
+If all you want is the ``.pdb`` and ``.xtc`` files, ``--no-starling`` leaves the
+``.starling`` archive out:
+
+.. code-block:: bash
+
+   starling my_sequences.fasta -c 200 --output_directory outputs --no-starling
+
+The archive is also where STARLING records how an ensemble was made, so that
+information goes into a plain-text file called ``starling_info.txt`` in the
+output directory instead, with one block per ensemble:
+
+.. code-block:: text
+
+   NAME                         : sequence_1
+   SEQUENCE                     : MQDRVKRPMNAFIVWSRDQRRKMALENPRMRNSEISKQLGYQWKMLTEAEKWPFFQEAQKLQAMHREKYPNYKYRPRRKAKMLPK
+   NUMBER_OF_RESIDUES           : 85
+   NUMBER_OF_CONFORMATIONS      : 200
+   IONIC_STRENGTH_MM            : 150.0
+   VERSION                      : 3.0.0
+   DATE                         : 2026-12-31 13:35:35
+   DEFAULT_ENCODER_WEIGHTS_PATH : https://github.com/idptools/starling/releases/download/v2.0.0/STARLING_v2.0.0_ViT_VAE_2025_10_14.ckpt
+   DEFAULT_DDPM_WEIGHTS_PATH    : https://github.com/idptools/starling/releases/download/v2.0.0/STARLING_v2.0.0_ViT_DDPM_2025_10_14.ckpt
+   STRUCTURE_FILES              : sequence_1_STARLING.pdb, sequence_1_STARLING.xtc
+
+A few things to know:
+
+* The file is added to, never overwritten, so a directory you send several
+  runs to keeps a block for every ensemble. If you re-run under the same name,
+  the block with the later ``DATE`` is the one that describes the files on
+  disk.
+* The distance maps aren't saved anywhere, so there's nothing for
+  ``load_ensemble()`` or the ``starling2*`` converters to read afterwards. Keep
+  the archive if you might want them.
+* ``--no-starling`` with ``--no-structures`` is an error, because nothing would
+  be saved.
 
 Relaxing structures
 ~~~~~~~~~~~~~~~~~~~
 
-STARLING predicts distance maps, and ``-r`` reconstructs 3D structures from
+STARLING predicts distance maps, and 3D structures are reconstructed from
 them by classical MDS followed by weighted SMACOF. This gets the global shape
 right but leaves bonds compressed and beads too close together, so by default
 each structure is then relaxed with the Mpipi-GG force field while restrained
@@ -66,12 +118,23 @@ of Langevin thermalization at 300 K. Local geometry ends up close to that of
 Mpipi-GG simulations while global dimensions are essentially unchanged. Use
 ``--no-relax`` for the raw reconstructed structures.
 
-``--relax fast`` computes the MDS starting point from only the eigenvectors it
-needs and runs 100 rather than 300 SMACOF iterations before relaxing, which
-makes the reconstruction about 4x faster for long sequences. The relaxed
-ensembles match the standard ones in fit to the distance maps, Rg, bond
-lengths and closest contacts, though individual conformations differ (see
-:ref:`relaxing-structures`).
+From STARLING 3.0.0 these relaxed structures are the output to trust, ahead of
+the distance maps, which is why they're now made by default (see
+:ref:`use-the-structures`). ``--no-structures`` skips them if all you want is
+the distance maps.
+
+To run the way STARLING 2.0.2 did, use ``--no-structures`` for distance maps
+only (2.0.2's default) or ``--no-relax`` for structures with no force field
+(2.0.2's ``-r``). ``--num-cpus`` and ``--num-mds-init`` no longer exist, so
+take them out of older commands. :ref:`matching-2-0-2` has the details.
+
+There are two relaxation modes. ``fast``, the default, computes the MDS
+starting point from only the eigenvectors it needs and runs 100 SMACOF
+iterations before relaxing. ``--relax full`` uses a full eigendecomposition
+and up to 300 SMACOF iterations, which makes the reconstruction about 4x
+slower for long sequences. The relaxed ensembles from the two match in fit to
+the distance maps, Rg, bond lengths and closest contacts, though individual
+conformations differ (see :ref:`relaxing-structures`).
 
 Structures built later from an archive (for example by ``starling2xtc``) are
 not relaxed; see :ref:`relaxing-existing-ensembles` for relaxing an existing
@@ -88,13 +151,13 @@ matches ``-c``:
 
 .. code-block:: bash
 
-    starling my_sequence.fasta -c 200 -r --remove-errors -o outputs
+    starling my_sequence.fasta -c 200 --remove-errors -o outputs
 
 Screening happens in two stages:
 
 1. The raw STARLING distance maps are screened with
    :meth:`~starling.structure.ensemble.Ensemble.check_for_errors`.
-2. When ``-r``/``--return_structures`` is also set, the reconstructed (and,
+2. Unless ``--no-structures`` is given, the reconstructed (and,
    by default, relaxed) 3D conformations are screened with
    :meth:`~starling.structure.ensemble.Ensemble.check_for_errors_trajectory`,
    which catches artefacts introduced by the MDS embedding itself. Relaxation
@@ -110,7 +173,7 @@ passed both screens.
 
 .. note::
 
-   Without ``-r``, only the distance-map screen can run - there is no
+   With ``--no-structures``, only the distance-map screen can run - there is no
    reconstructed trajectory to inspect - but the ``.starling`` archive still
    ends up free of erroneous distance maps.
 
@@ -271,5 +334,5 @@ Tips
 * ``starling2pdb`` and ``starling2xtc`` reconstruct (unrelaxed) structures when
   the archive has none, but they do not save them back into the ``.starling``
   archive, so the reconstruction is repeated on every call. To keep structures
-  with an archive, generate with ``-r`` or save an ensemble that has structures
-  from Python.
+  with an archive, generate without ``--no-structures`` or save an ensemble
+  that has structures from Python.

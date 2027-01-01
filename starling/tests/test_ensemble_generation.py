@@ -240,13 +240,13 @@ def test_cli_compile_forces_requires_and_forwards_relaxation(monkeypatch, tmp_pa
     seen = {}
     monkeypatch.setattr(cli, "generate", lambda **kwargs: seen.update(kwargs))
     arguments = ["starling", SHORT_SEQ, "--compile-forces", "--relax", "-o", str(tmp_path)]
-    if structures:
-        arguments.append("-r")
+    # structures are made by default, so it is --no-structures that takes them away
+    arguments.append("-r" if structures else "--no-structures")
     monkeypatch.setattr(sys, "argv", arguments)
     if structures:
         cli.main()
         assert seen["compile_forces"] is True
-        assert seen["relax"] == "standard"
+        assert seen["relax"] == "fast"
         assert seen["return_structures"] is True
     else:
         with pytest.raises(SystemExit) as error:
@@ -258,10 +258,10 @@ def test_cli_compile_forces_requires_and_forwards_relaxation(monkeypatch, tmp_pa
 class TestGenerateValidation:
     """Test parameter validation without actually running the model."""
 
-    @pytest.mark.parametrize("structures,relax", [(False, True), (False, "standard"), (False, "fast"), (True, False)])
+    @pytest.mark.parametrize("structures,relax", [(False, True), (False, "full"), (False, "fast"), (True, False)])
     def test_compile_forces_requires_relaxed_structures(self, structures, relax):
         with pytest.raises(
-            ValueError, match=r"requires relaxation \(relax='standard' or 'fast'\) and return_structures"
+            ValueError, match=r"requires relaxation \(relax='fast' or 'full'\) and return_structures"
         ):
             generate(SHORT_SEQ, compile_forces=True, return_structures=structures, relax=relax)
 

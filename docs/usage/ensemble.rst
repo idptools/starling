@@ -38,6 +38,14 @@ Calculating Ensemble Properties
 
 The ``Ensemble`` class provides methods to compute various biophysical properties:
 
+.. note::
+
+   Every method in this section and the next works from the ensemble's
+   **distance maps**, whether or not it has 3D structures. From STARLING 3.0.0
+   the structures are the more accurate output (see :ref:`use-the-structures`),
+   so if your ensemble has them and you care about more than global dimensions,
+   analyse the structures instead: :ref:`analysing-the-structures` shows how.
+
 .. code-block:: python
 
     # Get radius of gyration for all conformations
@@ -97,7 +105,12 @@ Working with 3D Structures
 Accessing and Generating Coordinates
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-STARLING can generate 3D structures from distance maps:
+From STARLING 3.0.0 the 3D structures are the output to trust (see
+:ref:`use-the-structures`). The ones to use are those made during generation,
+which is the default: they're refined as they're built, and a ``.starling``
+file keeps them. An ensemble generated without them
+(``return_structures=False`` or ``--no-structures``) can still build them
+from its distance maps:
 
 .. code-block:: python
 
@@ -121,10 +134,39 @@ STARLING can generate 3D structures from distance maps:
 
 Structures built by ``trajectory`` or ``build_ensemble_trajectory()`` come
 straight from MDS/SMACOF reconstruction and are not relaxed. Structures made by
-:func:`starling.generate` with ``return_structures=True`` are relaxed with the
-Mpipi-GG force field by default; to relax the structures of an ensemble you
+:func:`starling.generate` (by default; ``return_structures=True``) are relaxed with the
+Mpipi-GG force field; to relax the structures of an ensemble you
 have loaded, use :func:`starling.minimizer.relax_ensemble <starling.minimizer.relax.relax_ensemble>` (see
 :ref:`relaxing-existing-ensembles`).
+
+.. _analysing-the-structures:
+
+Analysing the structures
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+``ensemble.trajectory`` is a SOURSOP ``SSProtein`` with one frame per
+conformation, so anything SOURSOP or mdtraj can do is available:
+
+.. code-block:: python
+
+    # an ensemble with structures: straight from generate(), or loaded from its .starling file
+    structures = ensemble.trajectory
+
+    # one value per conformation, in Angstroms
+    rg = structures.get_radius_of_gyration()
+    end_to_end = structures.get_end_to_end_distance()
+
+    # distance between residues 10 and 50 (0-based) in every conformation, in Angstroms
+    r_10_50 = structures.get_inter_residue_COM_distance(10, 50)
+
+    # the coordinates themselves: (conformations, residues, 3).
+    # mdtraj holds them in nanometres, so multiply by 10 for Angstroms
+    coordinates = structures.traj.xyz * 10
+
+These numbers come from the structures. ``ensemble.radius_of_gyration()`` and
+the other methods above come from the distance maps; the two agree closely on
+global dimensions (less than 1% apart on average in our tests), and differ in
+local detail, where the structures are the ones to believe.
 
 Checking for errors
 ~~~~~~~~~~~~~~~~~~~

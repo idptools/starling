@@ -719,8 +719,8 @@ with ``template.index_of()``).
 **A quicker run.** Guidance is what takes the time. Two iterations over the
 second half of sampling need a quarter of it and give the same folded domain
 in the 3D structures (the distance maps end up about 1 Å further from it).
-``relax="fast"`` shortens the relaxation, and ``remove_errors=True`` replaces
-the odd conformation with a tail caught against the domain.
+``remove_errors=True`` replaces the odd conformation with a tail caught
+against the domain.
 
 .. code-block:: python
 
@@ -738,7 +738,6 @@ the odd conformation with a tail caught against the domain.
        constraint=constraint,
        return_structures=True,
        return_single_ensemble=True,
-       relax="fast",
        remove_errors=True,
    )
 

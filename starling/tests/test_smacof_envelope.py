@@ -6,7 +6,7 @@ tolerance and map-error weights) were chosen empirically, and are known to work
 for highly compact through highly expanded conformers. These tests pin that
 down. They sample STARLING ensembles for sequences spanning the full range of
 lengths and of length-normalized ensemble dimensions, reconstruct them exactly
-as generate() does before each relaxation mode ("standard" and "fast"), and
+as generate() does before each relaxation mode ("full" and "fast"), and
 check that each case still fits its distance maps as well as it did when the
 envelope was measured (2026-10-10). Any change to the SMACOF settings must keep
 passing them; a change that makes any case worse needs a deliberate decision
@@ -17,13 +17,13 @@ Fit errors span a factor of 20 across the range (expanded chains fit far better
 than compact ones), so a global limit set by the worst case would let the
 expanded end degrade several-fold unnoticed.
 
-The fast mode is checked where it differs from the standard one, before
+The fast mode is checked where it differs from the full one, before
 relaxation: its classical-MDS starting point must match the full
 eigendecomposition's, and its shorter SMACOF run must stay within its own
 envelope. After relaxation the two modes are compared directly, but that check
 is coarse. Relaxation refits every structure to its distance map, so even a
 random SMACOF start, or a single SMACOF iteration, relaxed to within 6% of the
-standard structures' fit.
+full structures' fit.
 """
 
 import numpy as np
@@ -37,7 +37,7 @@ from starling.inference.generation import (
     FAST_RELAX_SMACOF_ITERATIONS,
     RELAX_FAST,
     RELAX_MODES,
-    RELAX_STANDARD,
+    RELAX_FULL,
     _reconstruct_coordinates,
     _smacof_settings,
 )
@@ -75,7 +75,7 @@ SAMPLING_SEED = 0
 SAMPLING_DEVICE = "cpu"
 
 # Reference quality of each case, averaged over its conformations, measured
-# with the standard settings of 2026-10-10:
+# with the full settings of 2026-10-10:
 #   relative RMS distance error, sqrt(sum (d - D)^2 / sum D^2) over all pairs
 #   relative weighted stress, the same with the map-error weights SMACOF fits
 #   mean |bonded distance - map distance|, in Angstroms (before relaxation)
@@ -102,7 +102,7 @@ REFERENCE_QUALITY = {
 # Reference quality of the SMACOF structures that relax="fast" relaxes
 # (subspace-iteration start, FAST_RELAX_SMACOF_ITERATIONS iterations),
 # measured the same way on 2026-10-10. They fit the maps exactly as well as the
-# standard structures; only their bonds are rougher before relaxation (bond
+# full structures; only their bonds are rougher before relaxation (bond
 # error 4-28% higher), which relaxation repairs. CPU and CUDA agreed to within
 # 0.2%.
 REFERENCE_QUALITY_FAST = {
@@ -124,7 +124,7 @@ REFERENCE_QUALITY_FAST = {
     ("E", 380): (0.0099, 0.0103, 0.418),
 }
 
-REFERENCE_QUALITY_BY_RELAX_MODE = {RELAX_STANDARD: REFERENCE_QUALITY, RELAX_FAST: REFERENCE_QUALITY_FAST}
+REFERENCE_QUALITY_BY_RELAX_MODE = {RELAX_FULL: REFERENCE_QUALITY, RELAX_FAST: REFERENCE_QUALITY_FAST}
 
 # How much worse than its reference a case may get. Far above the 0.04%
 # hardware spread, and below the degradations this must catch: cutting SMACOF
@@ -482,7 +482,7 @@ def relative_start_difference(distance_maps: np.ndarray, device: torch.device | 
 @pytest.mark.parametrize("n_residues", LENGTHS)
 @pytest.mark.parametrize("motif", MOTIFS)
 def test_fast_start_matches_the_full_eigendecomposition(sample_maps, n_residues, motif):
-    """The fast mode starts SMACOF from the same structures as the standard one, from compact to expanded."""
+    """The fast mode starts SMACOF from the same structures as the full one, from compact to expanded."""
     difference = relative_start_difference(sample_maps(n_residues, motif), check_device(None))
     assert difference.max() < MAX_RELATIVE_START_DIFFERENCE
 
@@ -491,29 +491,29 @@ def test_fast_start_matches_the_full_eigendecomposition(sample_maps, n_residues,
 @pytest.mark.requires_weights
 @pytest.mark.parametrize("n_residues", LENGTHS)
 @pytest.mark.parametrize("motif", MOTIFS)
-def test_fast_relaxation_matches_standard_relaxation(relax, n_residues, motif):
+def test_fast_relaxation_matches_full_relaxation(relax, n_residues, motif):
     """
-    Relaxed fast ensembles match relaxed standard ones in fit, Rg, bonds and closest contacts.
+    Relaxed fast ensembles match relaxed full ones in fit, Rg, bonds and closest contacts.
 
     This is a coarse check (see the module docstring); the fast mode is
     checked closely before relaxation, by the start and envelope tests above.
     """
-    distance_maps, standard_a = relax(n_residues, motif, RELAX_STANDARD)
+    distance_maps, full_a = relax(n_residues, motif, RELAX_FULL)
     _, fast_a = relax(n_residues, motif, RELAX_FAST)
     assert np.isfinite(fast_a).all()
 
-    standard_quality = reconstruction_quality(distance_maps, standard_a)
+    full_quality = reconstruction_quality(distance_maps, full_a)
     fast_quality = reconstruction_quality(distance_maps, fast_a)
     for metric in ("rms", "weighted_stress"):
-        assert fast_quality[metric].mean() <= standard_quality[metric].mean() * (1 + RELATIVE_MARGIN)
+        assert fast_quality[metric].mean() <= full_quality[metric].mean() * (1 + RELATIVE_MARGIN)
 
-    standard_rg = radius_of_gyration_from_coordinates(standard_a).mean()
+    full_rg = radius_of_gyration_from_coordinates(full_a).mean()
     fast_rg = radius_of_gyration_from_coordinates(fast_a).mean()
-    assert abs(fast_rg / standard_rg - 1) < MAX_RELAXED_RG_DIFFERENCE
+    assert abs(fast_rg / full_rg - 1) < MAX_RELAXED_RG_DIFFERENCE
 
-    assert abs(mean_bond_length_a(fast_a) - mean_bond_length_a(standard_a)) < MAX_RELAXED_BOND_DIFFERENCE_A
+    assert abs(mean_bond_length_a(fast_a) - mean_bond_length_a(full_a)) < MAX_RELAXED_BOND_DIFFERENCE_A
 
-    contact_difference = closest_nonbonded_distance_a(fast_a).mean() - closest_nonbonded_distance_a(standard_a).mean()
+    contact_difference = closest_nonbonded_distance_a(fast_a).mean() - closest_nonbonded_distance_a(full_a).mean()
     assert abs(contact_difference) < MAX_RELAXED_CONTACT_DIFFERENCE_A
 
 
@@ -620,11 +620,11 @@ def test_reconstruction_rejects_unknown_initializations():
 
 
 def test_each_relaxation_mode_has_its_smacof_settings():
-    """Unrelaxed structures keep the standard settings, since nothing afterwards repairs a shorter run."""
+    """Unrelaxed structures keep the full settings, since nothing afterwards repairs a shorter run."""
     assert _smacof_settings(False) == (FULL_EIGENDECOMPOSITION, DEFAULT_SMACOF_ITERATIONS)
-    assert _smacof_settings(RELAX_STANDARD) == (FULL_EIGENDECOMPOSITION, DEFAULT_SMACOF_ITERATIONS)
+    assert _smacof_settings(RELAX_FULL) == (FULL_EIGENDECOMPOSITION, DEFAULT_SMACOF_ITERATIONS)
     assert _smacof_settings(RELAX_FAST) == (SUBSPACE_ITERATION, FAST_RELAX_SMACOF_ITERATIONS)
-    # the backend takes only normalized modes; generate() turns True into "standard"
+    # the backend takes only normalized modes; generate() turns True into the default mode
     for unknown in (True, None, "quick", "Fast"):
         with pytest.raises(ValueError, match="relax must be one of"):
             _smacof_settings(unknown)
@@ -634,7 +634,7 @@ def test_each_relaxation_mode_has_its_smacof_settings():
     "relax_mode,expected_initialization,expected_iterations,expect_relaxation",
     [
         (False, FULL_EIGENDECOMPOSITION, DEFAULT_SMACOF_ITERATIONS, False),
-        (RELAX_STANDARD, FULL_EIGENDECOMPOSITION, DEFAULT_SMACOF_ITERATIONS, True),
+        (RELAX_FULL, FULL_EIGENDECOMPOSITION, DEFAULT_SMACOF_ITERATIONS, True),
         (RELAX_FAST, SUBSPACE_ITERATION, FAST_RELAX_SMACOF_ITERATIONS, True),
     ],
 )

@@ -69,30 +69,30 @@ docker run --rm --gpus all \
   --ionic_strength 150
 ```
 
-This generates a `.starling` archive containing 200 distance-map conformations.
+This generates 200 conformations and writes a `.starling` archive plus the 3D structures as a PDB topology and an XTC trajectory. From STARLING 3.0.0 the structures are made by default, and they are the output to use. They are relaxed with the Mpipi-GG force field (restrained to their STARLING distance maps); add `--no-relax` to get the raw reconstructed structures instead.
 
-### Single sequence with 3D structures
+**Output files:**
 
-Add `-r` / `--return_structures` to also produce PDB topology and XTC trajectory files. These structures are relaxed with the Mpipi-GG force field (restrained to their STARLING distance maps) by default; add `--no-relax` to get the raw reconstructed structures instead:
+| File | Description |
+|------|-------------|
+| `<name>.starling` | Binary ensemble archive (distance maps + metadata, plus the structures unless `--no-structures` is used). Not written with `--no-starling` |
+| `<name>_STARLING.pdb` | PDB topology (unless `--no-structures` is used) |
+| `<name>_STARLING.xtc` | XTC trajectory with all conformations (unless `--no-structures` is used) |
+
+`<name>` is `sequence_1` for a single sequence (or the `--outname` you pass), or the sequence names from your input file.
+
+### Single sequence, distance maps only
+
+Add `--no-structures` to skip the 3D structures and write only the `.starling` archive of distance maps, as STARLING 2.0.2 did by default:
 
 ```bash
 docker run --rm --gpus all \
   -v $(pwd)/output:/work \
   starling MQDRVKRPMNAFIVWSRDQRRKMALENPRMRNSEISKQLGYQWKMLTEK \
   -c 200 \
-  --return_structures \
+  --no-structures \
   --ionic_strength 150
 ```
-
-**Output files:**
-
-| File | Description |
-|------|-------------|
-| `<name>.starling` | Binary ensemble archive (distance maps + metadata, plus the structures when `--return_structures` is used) |
-| `<name>_STARLING.pdb` | PDB topology (when `--return_structures` is used) |
-| `<name>_STARLING.xtc` | XTC trajectory with all conformations (when `--return_structures` is used) |
-
-`<name>` is `sequence_1` for a single sequence (or the `--outname` you pass), or the sequence names from your input file.
 
 ### From a FASTA file
 
@@ -104,7 +104,6 @@ docker run --rm --gpus all \
   -v $(pwd)/output:/work \
   starling /input/sequences.fasta \
   -c 500 \
-  --return_structures \
   --output_directory /work
 ```
 
@@ -117,9 +116,11 @@ docker run --rm --gpus all \
 | `--sampler` | `ddim` | Sampler: `ddim`, `ddpm`, `plms` or `dpmpp` |
 | `-d, --device` | auto | Device: `cpu`, `cuda:0`, `cuda:1`, etc. |
 | `-b, --batch_size` | 100 | Batch size for generation |
-| `-r, --return_structures` | off | Generate PDB + XTC 3D structures (relaxed with Mpipi-GG by default) |
-| `--relax / --no-relax` | relax with `-r` | Relax the `-r` structures with Mpipi-GG; `--relax` without `-r` is an error |
-| `--compile-forces` | off | Fuse the CUDA thermalization forces for faster relaxation of large jobs (needs `-r`, relaxation and a GPU) |
+| `--no-structures` | off | Skip the 3D structures and write only the distance maps. Structures (PDB + XTC, relaxed with Mpipi-GG) are made by default |
+| `-r, --return_structures` | — | Accepted so that older commands still run; structures are the default, so it changes nothing |
+| `--no-starling` | off | Don't write the `.starling` archive, only the PDB + XTC files; the archive's metadata goes into `starling_info.txt` in the output directory. Can't be combined with `--no-structures` |
+| `--relax [fast\|full]` / `--no-relax` | `fast` | Relax the structures with Mpipi-GG; `full` runs the whole MDS reconstruction first and is slower, and `--no-relax` keeps the raw reconstructed structures |
+| `--compile-forces` | off | Fuse the CUDA thermalization forces for faster relaxation of large jobs (needs structures, relaxation and a GPU) |
 | `--ionic_strength` | 150 | Solvent ionic strength in mM (STARLING was trained at 20, 150 and 300 mM) |
 | `--remove-errors` | off | Discard physically impossible conformations and regenerate replacements |
 | `-o, --output_directory` | `.` | Output directory (must already exist) |
@@ -283,7 +284,6 @@ docker run --rm \
   -v $(pwd)/output:/work \
   starling MQDRVKRPMNAFIVWSRDQRRKMALENPRMRNSEISKQLGYQWKMLTEK \
   -c 50 \
-  --return_structures \
   --device cpu
 ```
 

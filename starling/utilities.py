@@ -10,14 +10,23 @@ import os
 import pickle
 import platform
 import warnings
-from collections.abc import Iterator
-from typing import Any, Final
+from collections.abc import Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Final
 
 import numpy as np
 import torch
 
+if TYPE_CHECKING:
+    # only for type hints: importing Ensemble at runtime would be circular
+    from starling.structure.ensemble import Ensemble
+
 # code that allows access to the data directory
 _ROOT = os.path.abspath(os.path.dirname(__file__))
+
+# Plain-text file that records the metadata of ensembles whose .starling file
+# was not written (generate(write_starling_file=False), starling --no-starling).
+# One file per output directory, with one block per ensemble.
+STARLING_INFO_FILENAME: Final[str] = "starling_info.txt"
 
 # float32 matmul precision the diffusion model and VAE run at during inference
 # (and training). "high" lets CUDA use TF32 tensor cores on Ampere and newer
@@ -499,6 +508,81 @@ def write_starling_ensemble(
     else:
         with open(filename, "wb") as file:
             pickle.dump(save_dict, file)
+
+
+def append_starling_info(
+    ensemble_object: "Ensemble",
+    sequence_name: str,
+    output_directory: str | os.PathLike[str],
+    structure_filenames: Sequence[str],
+) -> str:
+    """
+    Add one ensemble's metadata to the starling_info.txt file in a directory.
+
+    This is what gets written in place of a .starling file when only the
+    structure files are wanted: everything a .starling file records apart
+    from the distance maps and the structures themselves, so the structure
+    files can still be traced back to the sequence, ionic strength, STARLING
+    version, date and model weights that made them.
+
+    The file is appended to, never overwritten, so a directory that collects
+    ensembles from several runs keeps a block for each of them. Each block is
+    a set of ``KEY : value`` lines followed by a blank line. Re-running under
+    the same name adds a second block for that name; the one with the later
+    DATE describes the structure files on disk.
+
+    Parameters
+    ----------
+    ensemble_object : starling.structure.ensemble.Ensemble
+        The ensemble whose metadata is recorded.
+    sequence_name : str
+        Name the ensemble's files were saved under.
+    output_directory : str or os.PathLike
+        Existing directory holding the structure files; starling_info.txt
+        is written here.
+    structure_filenames : sequence of str
+        Names (not paths) of the structure files written for this ensemble.
+        Must not be empty, because without a .starling file the structure
+        files are the only copy of the ensemble.
+
+    Returns
+    -------
+    str
+        Path of the starling_info.txt file.
+
+    Raises
+    ------
+    ValueError
+        If ``structure_filenames`` is empty.
+    """
+    if len(structure_filenames) == 0:
+        raise ValueError(
+            f"No structure files were written for {sequence_name}, so there is nothing for "
+            f"{STARLING_INFO_FILENAME} to describe."
+        )
+
+    # same fields, under the same names, as write_starling_ensemble() stores
+    # (the ionic strength, in mM, is left out there too when it is unknown)
+    fields: dict[str, str | int | float] = {
+        "NAME": sequence_name,
+        "SEQUENCE": ensemble_object.sequence,
+        "NUMBER_OF_RESIDUES": len(ensemble_object.sequence),
+        "NUMBER_OF_CONFORMATIONS": len(ensemble_object),
+    }
+    if ensemble_object.ionic_strength is not None:
+        fields["IONIC_STRENGTH_MM"] = ensemble_object.ionic_strength
+    for key in ("VERSION", "DATE", "DEFAULT_ENCODER_WEIGHTS_PATH", "DEFAULT_DDPM_WEIGHTS_PATH"):
+        fields[key] = ensemble_object.metadata[key]
+    fields["STRUCTURE_FILES"] = ", ".join(structure_filenames)
+
+    key_width = max(len(key) for key in fields)
+    info_path = os.path.join(output_directory, STARLING_INFO_FILENAME)
+    with open(info_path, "a") as info_file:
+        for key, value in fields.items():
+            info_file.write(f"{key:<{key_width}} : {value}\n")
+        info_file.write("\n")
+
+    return info_path
 
 
 def read_starling_ensemble(filename):

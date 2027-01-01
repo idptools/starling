@@ -1,9 +1,9 @@
 """
 Time STARLING generating 3D structures with the fast MDS reconstruction and relaxation.
 
-This is generate(return_structures=True, relax="fast"): distance maps, the
-faster MDS reconstruction, then the same Mpipi-GG minimization and
-thermalization as the standard mode.
+This is what generate() does by default: distance maps, the fast MDS
+reconstruction, then Mpipi-GG minimization and thermalization
+(return_structures=True, relax="fast").
 
 Usage
 -----

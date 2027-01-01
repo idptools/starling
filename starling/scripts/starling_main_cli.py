@@ -10,7 +10,7 @@ import starling
 from starling import configs
 from starling._version import __version__
 from starling.frontend.ensemble_generation import generate
-from starling.inference.generation import RELAX_MODES, RELAX_STANDARD
+from starling.inference.generation import DEFAULT_RELAX_MODE, RELAX_MODES
 from starling.utilities import check_device
 
 
@@ -123,8 +123,9 @@ def main():
         type=str,
         default=None,
         help=(
-            "If provided and a single sequence is provided, names the output files: <outname>.starling, "
-            "plus <outname>_STARLING.pdb and <outname>_STARLING.xtc with -r (default: sequence_1)"
+            "If provided and a single sequence is provided, names the output files: <outname>.starling "
+            "(unless --no-starling is given), plus <outname>_STARLING.pdb and <outname>_STARLING.xtc "
+            "unless --no-structures is given (default: sequence_1)"
         ),
     )
     parser.add_argument(
@@ -132,7 +133,35 @@ def main():
         "--return_structures",
         action="store_true",
         default=False,
-        help="Return the 3D structures, relaxed with Mpipi-GG (see --relax) unless --no-relax is given (default: False)",
+        help=(
+            "Return the 3D structures, relaxed with Mpipi-GG (see --relax) unless --no-relax is given. "
+            "This is the default from STARLING 3.0.0, so the flag changes nothing; it is kept so that "
+            "existing commands still run. Cannot be combined with --no-structures"
+        ),
+    )
+    parser.add_argument(
+        "--no-structures",
+        dest="no_structures",
+        action="store_true",
+        default=False,
+        help=(
+            "Do not build 3D structures: only the .starling archive with the distance maps is written, "
+            "which is quicker. Without this flag the 3D structures are built, relaxed and written as "
+            ".pdb/.xtc files (default: False)"
+        ),
+    )
+    parser.add_argument(
+        "--no-starling",
+        dest="no_starling",
+        action="store_true",
+        default=False,
+        help=(
+            "Do not write the .starling archive: only the .pdb/.xtc structure files are written, and "
+            "the metadata the archive would have held (name, sequence, number of conformations, ionic "
+            "strength, STARLING version, date and model weights) is added to starling_info.txt in the "
+            "output directory, one block per ensemble. The distance maps are not saved. Cannot be "
+            "combined with --no-structures (default: False)"
+        ),
     )
     parser.add_argument(
         "-v",
@@ -165,7 +194,7 @@ def main():
             "distances and regenerate replacements, so the number of conformations "
             "written still matches -c/--conformations. Filtering happens before "
             "anything is written to disk, so the .xtc/.pdb and .starling outputs "
-            "contain only clean conformations. With -r/--return_structures the "
+            "contain only clean conformations. Unless --no-structures is given, the "
             "reconstructed 3D conformations are screened as well as the distance "
             "maps (default: False)"
         ),
@@ -174,7 +203,7 @@ def main():
         "--relax",
         dest="relax",
         nargs="?",
-        const=RELAX_STANDARD,
+        const=DEFAULT_RELAX_MODE,
         choices=RELAX_MODES,
         default=None,
         help=(
@@ -182,14 +211,14 @@ def main():
             "restrained to their STARLING distance maps, then thermalize them briefly "
             "at 300 K. This fixes the compressed bonds and close contacts left by MDS "
             "reconstruction, giving local geometry close to Mpipi-GG simulations while "
-            "keeping global dimensions. 'standard' (the default, and what --relax alone "
-            "means) reconstructs each structure as STARLING always has before relaxing "
-            "it; 'fast' runs a shorter MDS step first and leaves relaxation to finish "
-            "the fit, giving ensembles that match the standard ones in fit, Rg, bonds "
+            "keeping global dimensions. 'fast' (the default, and what --relax alone "
+            "means) runs a short MDS step first and leaves relaxation to finish the fit; "
+            "'full' runs the whole MDS reconstruction before relaxing, which is slower "
+            "and gives ensembles that match the fast ones in fit, Rg, bonds "
             "and closest contacts, though individual conformations differ. Relaxation acts on "
-            "the 3D structures, so --relax requires -r/--return_structures. With "
+            "the 3D structures, so --relax cannot be used with --no-structures. With "
             "--remove-errors, relaxation runs before the 3D error screen (default: "
-            "'standard' whenever -r is given, as starling.generate() does)"
+            "'fast', as starling.generate() does)"
         ),
     )
     parser.add_argument(
@@ -204,7 +233,8 @@ def main():
         action="store_true",
         help=(
             "Fuse CUDA thermalization forces for sustained throughput; adds compilation "
-            "startup time. Requires -r and relaxation (so cannot be used with --no-relax)."
+            "startup time. Requires structures and relaxation (so cannot be used with "
+            "--no-structures or --no-relax)."
         ),
     )
     parser.add_argument(
@@ -257,20 +287,33 @@ def main():
         )
         sys.exit(1)
 
-    # relax ("standard") by default whenever structures are made, matching
-    # starling.generate(); without -r there is nothing to relax
+    # 3D structures are made unless --no-structures says otherwise (the
+    # default from STARLING 3.0.0, matching starling.generate()). -r asks for
+    # what is now the default, so it only matters if it contradicts --no-structures
+    if args.return_structures and args.no_structures:
+        parser.error("-r/--return_structures and --no-structures cannot be used together")
+    return_structures = not args.no_structures
+
+    # without the .starling archive the structure files are all that is saved
+    if args.no_starling and args.no_structures:
+        parser.error("--no-starling and --no-structures cannot be used together: nothing would be saved")
+
+    # relax (in the default mode) whenever structures are made, matching
+    # starling.generate(); with --no-structures there is nothing to relax
     if args.relax is None:
-        relax = RELAX_STANDARD if args.return_structures else False
+        relax = DEFAULT_RELAX_MODE if return_structures else False
     else:
         relax = args.relax
 
-    if args.compile_forces and (not relax or not args.return_structures):
-        parser.error("--compile-forces requires relaxation and -r/--return_structures (it cannot be used with --no-relax)")
+    if args.compile_forces and (not relax or not return_structures):
+        parser.error(
+            "--compile-forces requires structures and relaxation (it cannot be used with --no-structures or --no-relax)"
+        )
 
-    # relaxation acts on 3D structures, so without -r an explicit --relax would silently do nothing
-    if args.relax and not args.return_structures:
+    # relaxation acts on 3D structures, so with --no-structures an explicit --relax would silently do nothing
+    if args.relax and not return_structures:
         print(
-            "ERROR: --relax relaxes the 3D structures, so it requires -r/--return_structures.",
+            "ERROR: --relax relaxes the 3D structures, so it cannot be used with --no-structures.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -286,7 +329,7 @@ def main():
         device=args.device,
         steps=args.steps,
         sampler=args.sampler,
-        return_structures=args.return_structures,
+        return_structures=return_structures,
         batch_size=args.batch_size,
         output_directory=args.output_directory,
         output_name=args.outname,
@@ -298,6 +341,7 @@ def main():
         relax=relax,
         compile_forces=args.compile_forces,
         seed=args.seed,
+        write_starling_file=not args.no_starling,
     )
 
 

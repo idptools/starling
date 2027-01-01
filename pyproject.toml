@@ -32,7 +32,7 @@ dependencies = [
 	'PyYAML',
 	'h5py',
 	'pandas',
-	'protfasta',
+	'protfasta>=0.1.28',
 	'soursop',
 	'hdf5plugin',
 	'mdtraj>=1.9.7',
@@ -95,7 +95,8 @@ where = ["."]
 starling = [
     "py.typed",
 	"configs/**",
-	"minimizer/data/*.tsv"
+	"minimizer/data/*.tsv",
+	"tests/structure_data/*.pdb"
 ]
 
 [tool.pytest.ini_options]

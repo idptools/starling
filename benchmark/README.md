@@ -5,8 +5,8 @@ These scripts measure how fast STARLING generates ensembles on your computer, in
 | Script | Mode | What `generate()` is asked for |
 |---|---|---|
 | `benchmark_distance_maps.py` | Distance maps only | `return_structures=False` |
-| `benchmark_mds_standard.py` | Maps + 3D structures, standard MDS, relaxed | `return_structures=True, relax="standard"` (the default when structures are requested) |
-| `benchmark_mds_fast.py` | Maps + 3D structures, fast MDS, relaxed | `return_structures=True, relax="fast"` |
+| `benchmark_mds_fast.py` | Maps + 3D structures, fast MDS, relaxed | `return_structures=True, relax="fast"` (what `generate()` does by default) |
+| `benchmark_mds_full.py` | Maps + 3D structures, full MDS, relaxed | `return_structures=True, relax="full"` |
 | `run_all.py` | All three, then a comparison table | |
 
 Both structure modes relax every structure the same way (Mpipi-GG minimization then a short thermalization); they differ only in the MDS reconstruction before it.
@@ -23,8 +23,8 @@ or one mode at a time:
 
 ```bash
 python benchmark_distance_maps.py
-python benchmark_mds_standard.py
 python benchmark_mds_fast.py
+python benchmark_mds_full.py
 ```
 
 The first run downloads the model weights if they are not already cached.

@@ -21,6 +21,204 @@ STARLING is designed for:
 * Predicting conformational properties of disordered regions
 * Exploring the conformational space of proteins with significant disorder
 
+.. _use-the-structures:
+
+Which output to use: the 3D structures
+--------------------------------------
+
+.. important::
+
+   **From STARLING 3.0.0, treat the 3D structures as the ensemble.** STARLING
+   now makes them by default (``return_structures=True`` in Python, and no
+   flag needed on the command line), so do your analysis on them. In earlier
+   versions the distance maps were the
+   output to trust, because the structures rebuilt from them had compressed
+   bonds and overlapping beads. That's no longer true: the structures are now
+   refined as they're built, and they're the more accurate of the two.
+
+STARLING's model predicts a distance map for each conformation, and the 3D
+structure is built from that map. Building it used to be a plain conversion.
+It's now a refinement, for three reasons:
+
+* **A structure is a real 3D object, and a distance map needn't be.** Every
+  distance in a map is predicted with its own small error, so the distances in
+  one map don't quite agree with each other, and no set of 3D coordinates
+  reproduces all of them at once. Reconstruction finds the coordinates that
+  fit the map best, leaning hardest on the distances STARLING predicts most
+  accurately.
+* **The structures are relaxed with Mpipi-GG**, the force field behind the
+  simulations STARLING was trained on, while held to their distance map (see
+  :ref:`relaxing-structures`). Bond lengths, bond angles, dihedrals and
+  closest contacts end up close to those of Mpipi-GG simulations.
+* **Helices and folded domains exist only in the structures.** A
+  ``HelicityConstraint`` or ``StructureConstraint`` steers the distance maps
+  towards the right shape, but the helix or domain itself is built in 3D (see
+  :doc:`constraints`).
+
+The global shape doesn't change: in our tests the average radius of gyration
+and end-to-end distance from the structures and from the maps differ by less
+than 1%. What you gain is everything that depends on where the beads actually
+are.
+
+.. code-block:: python
+
+    from starling import generate
+
+    sequence = "MQDRVKRPMNAFIVWSRDQRRKMALENPRMRNSEISKQLGYQWKMLTEAEKWPFFQEAQKLQAMHREKYPNYKYRPRRKAKMLPK"
+    # 3D structures are made by default (return_structures=True)
+    ensemble = generate(sequence, conformations=100, return_single_ensemble=True)
+
+    # the refined structures, as a SOURSOP SSProtein with one frame per conformation
+    structures = ensemble.trajectory
+
+    # one value per conformation, in Angstroms
+    rg = structures.get_radius_of_gyration()
+    end_to_end = structures.get_end_to_end_distance()
+
+    # distance between residues 10 and 50 (0-based) in every conformation, in Angstroms
+    r_10_50 = structures.get_inter_residue_COM_distance(10, 50)
+
+    # the coordinates themselves, for anything else: (conformations, residues, 3).
+    # mdtraj holds them in nanometres, so multiply by 10 for Angstroms
+    coordinates = structures.traj.xyz * 10
+
+    # the .starling file keeps the structures, and save_trajectory() writes PDB + XTC
+    ensemble.save("my_ensemble")
+    ensemble.save_trajectory("my_ensemble")
+
+Three things to know:
+
+* **The analysis methods on** ``Ensemble`` **read the distance maps, not the
+  structures.** ``radius_of_gyration()``, ``end_to_end_distance()``,
+  ``rij()``, ``local_radius_of_gyration()``, ``hydrodynamic_radius()``,
+  ``distance_maps()`` and ``contact_map()`` all work from the maps, whether or
+  not the ensemble has structures. To analyse the structures, go through
+  ``ensemble.trajectory`` as above (see the
+  `SOURSOP documentation <https://soursop.readthedocs.io/>`_ for everything an
+  ``SSProtein`` can do).
+* **Only structures made during generation are refined.** If you generate
+  with ``return_structures=False`` (``--no-structures``) and build structures
+  afterwards (with
+  ``ensemble.trajectory``, ``build_ensemble_trajectory()``, ``starling2xtc`` or
+  ``starling2pdb``), they aren't relaxed, and they don't get the helices or
+  folded domains a constraint asked for. You can relax them afterwards (see
+  :ref:`relaxing-existing-ensembles`), but it's simpler to keep the default.
+* **The maps are still fine for global dimensions.** If all you want is the
+  radius of gyration or end-to-end distance of a lot of sequences, the maps
+  give the same answer, and ``return_structures=False`` (``--no-structures``)
+  skips the time it takes to build structures.
+
+.. _matching-2-0-2:
+
+Getting STARLING 2.0.2 behaviour
+--------------------------------
+
+STARLING 3.0.0 does more by default than 2.0.2 did. If you've got a pipeline
+built around 2.0.2, or you're comparing against ensembles you made with it,
+here's how to get the same kind of output from 3.0.0.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 35 35
+
+   * - What 2.0.2 gave you
+     - Python, in 3.0.0
+     - Command line, in 3.0.0
+   * - Distance maps only (the 2.0.2 default)
+     - ``generate(seq, return_structures=False)``
+     - ``starling <seq> --no-structures``
+   * - Structures built from the maps, with no force field (2.0.2's ``-r`` /
+       ``return_structures=True``)
+     - ``generate(seq, relax=False)``
+     - ``starling <seq> --no-relax``
+
+**Distance maps only.** This is what 2.0.2 made unless you asked for more.
+Switch the structures off:
+
+.. code-block:: python
+
+    from starling import generate
+
+    sequence = "MQDRVKRPMNAFIVWSRDQRRKMALENPRMRNSEISKQLGYQWKMLTEAEKWPFFQEAQKLQAMHREKYPNYKYRPRRKAKMLPK"
+
+    # in 2.0.2 this was generate(sequence, return_single_ensemble=True)
+    ensemble = generate(sequence, return_structures=False, return_single_ensemble=True)
+
+    # the analysis methods read the maps, just as they did in 2.0.2
+    rg = ensemble.radius_of_gyration()
+    end_to_end = ensemble.end_to_end_distance()
+    distance_maps = ensemble.distance_maps()
+
+.. code-block:: bash
+
+    # in 2.0.2 this was: starling <sequence> -c 400
+    starling <sequence> -c 400 --no-structures
+
+It's the same models (the weights haven't changed since 2.0.0) and the same
+sampling defaults (DDIM, 30 steps, 400 conformations, 150 mM), and it takes
+about as long as 2.0.2 did, since no structures are built.
+
+**Structures with no force field.** 2.0.2 built structures only when you asked
+(``-r`` or ``return_structures=True``), and it didn't relax them. Switch the
+relaxation off:
+
+.. code-block:: python
+
+    # in 2.0.2 this was generate(sequence, return_structures=True, return_single_ensemble=True)
+    ensemble = generate(sequence, relax=False, return_single_ensemble=True)
+
+    # the raw reconstructed structures
+    structures = ensemble.trajectory
+
+.. code-block:: bash
+
+    # in 2.0.2 this was: starling <sequence> -r
+    starling <sequence> --no-relax
+
+``-r`` is still accepted, so a 2.0.2 command with ``-r`` in it only needs
+``--no-relax`` added.
+
+**What you can't get back.** A few things changed for good, so 3.0.0 gives the
+same kind of ensemble as 2.0.2 without being number-for-number identical:
+
+* **The same seed gives different conformations.** 2.0.2 ran its models in
+  training mode by mistake, which hid the ionic strength from the model at
+  random about a fifth of the time. That's fixed, so individual maps differ.
+  The ensembles agree: in six tests (five sequences of 60-140 residues, at
+  150 mM or 20 mM, with 400 conformations each) the mean radius of gyration
+  from 3.0.0 was within 2% of 2.0.2's and the mean end-to-end distance within
+  3%, which is the sampling noise you'd expect from 400 conformations.
+* **Unrelaxed structures are built by a better method.** 2.0.2's
+  reconstruction has been removed, and ``relax=False`` gives the new weighted
+  reconstruction without the force field. That's a good thing: in 2.0.2's
+  structures about a third of the bonds were shorter than 3 Å (3.2 ± 0.5 Å on
+  average) and the odd one was broken (up to 27 Å), where ``relax=False`` now
+  gives 3.5-3.6 ± 0.15 Å with none broken, and the default relaxed structures
+  give 3.8 ± 0.2 Å.
+* ``num_cpus_mds`` **and** ``num_mds_init`` **are gone** (``--num-cpus`` and
+  ``--num-mds-init`` on the command line). They tuned the old reconstruction.
+  Delete them from your calls; leaving them in gives a ``TypeError`` in Python
+  and an ``unrecognized arguments`` error on the command line.
+* **Kirkwood-Riseman hydrodynamic radii are larger.** The formula was
+  corrected, which raises ``hydrodynamic_radius(mode="kr")`` by a factor of
+  N/(N-1) for a chain of N residues. The default (Nygaard) mode is unchanged
+  (see :doc:`ensemble`).
+* **Constrained ensembles sit much closer to their targets**, because
+  constraint guidance was reworked (see :doc:`constraints`).
+* **DDIM and PLMS with unusual step counts** use corrected timestep grids. The
+  default of 30 steps, and 100 steps, use the same grids as before.
+
+**If you need 2.0.2 exactly**, say to reproduce numbers you've already
+published, install that version in an environment of its own (it uses the
+same model weights as 3.0.0):
+
+.. code-block:: bash
+
+    conda create -n starling-2.0.2 python=3.11 -y
+    conda activate starling-2.0.2
+    # 2.0.2's starling command needs psutil, which it didn't install for you
+    pip install idptools-starling==2.0.2 psutil
+
 Basic Ensemble Generation
 --------------------------
 
@@ -40,9 +238,10 @@ Common Parameters:
 * ``--ionic_strength``: Ionic strength in mM (default: 150)
 * ``-s``/``--steps``: Number of diffusion steps (default: 30)
 * ``--sampler``: Sampling algorithm to use (default: "ddim")
-* ``-r``: Also write 3D structures (PDB + XTC), relaxed with Mpipi-GG unless
-  ``--no-relax`` is given (see :ref:`relaxing-structures`; ``--relax fast``
-  selects the faster relaxation mode)
+* ``--no-structures``: Skip the 3D structures. By default 3D structures
+  (PDB + XTC) are written too, relaxed with Mpipi-GG unless ``--no-relax`` is
+  given (see :ref:`relaxing-structures`; ``--relax full`` selects the slower,
+  full relaxation mode). ``-r``, which used to switch them on, is still accepted
 
 For a complete list of options, run:
 
@@ -311,6 +510,16 @@ Save ensembles in STARLING format for later use:
         output_directory="results"
     )
 
+    # Just the structure files: results/sequence_1_STARLING.pdb and .xtc are
+    # written, but not sequence_1.starling. What the .starling file records
+    # about how the ensemble was made goes into results/starling_info.txt
+    ensembles = generate(
+        sequence,
+        conformations=100,
+        output_directory="results",
+        write_starling_file=False
+    )
+
 :meth:`~starling.structure.ensemble.Ensemble.save` treats anything after the
 last ``.`` in its argument as an extension and replaces it, so include
 ``.starling`` yourself when a name contains dots (for example
@@ -318,6 +527,11 @@ last ``.`` in its argument as an extension and replaces it, so include
 when it saves to ``output_directory``. Because sequence names become file
 names, ``generate()`` rejects names containing ``/`` when ``output_directory``
 is set.
+
+With ``write_starling_file=False`` (``--no-starling`` on the command line) the
+distance maps aren't saved anywhere, so only do this if the structure files
+are all you need on disk; the ensembles ``generate()`` returns still have both.
+See :ref:`structure-files-only` for what ``starling_info.txt`` holds.
 
 Loading Ensembles
 ~~~~~~~~~~~~~~~~~
@@ -376,9 +590,9 @@ Relaxing structures
 
 STARLING predicts distance maps; 3D structures are reconstructed from them by
 classical MDS followed by weighted SMACOF. This gets the global shape right but
-leaves bonds compressed and beads too close together. When
-``return_structures=True``, :func:`starling.generate` therefore relaxes each
-structure by default (``relax="standard"``) with the Mpipi-GG force field while
+leaves bonds compressed and beads too close together. Whenever structures
+are made (the default), :func:`starling.generate` therefore relaxes each
+structure by default (``relax="fast"``) with the Mpipi-GG force field while
 restraining it to its STARLING distance map: a FIRE energy minimization
 followed by 250 steps of Langevin thermalization at 300 K. This gives bond,
 angle and dihedral distributions close to those of Mpipi-GG simulations while
@@ -386,11 +600,11 @@ leaving global dimensions essentially unchanged.
 
 .. code-block:: python
 
-    # relaxed structures (the default, relax="standard")
+    # relaxed structures (the default, relax="fast")
     ensemble = generate(sequence, return_structures=True, return_single_ensemble=True)
 
-    # relaxed structures after a faster MDS step
-    fast = generate(sequence, return_structures=True, relax="fast", return_single_ensemble=True)
+    # relaxed structures after the full, slower MDS step
+    full = generate(sequence, return_structures=True, relax="full", return_single_ensemble=True)
 
     # raw MDS/SMACOF structures
     raw = generate(sequence, return_structures=True, relax=False, return_single_ensemble=True)
@@ -400,21 +614,20 @@ leaving global dimensions essentially unchanged.
 
 There are two relaxation modes, which relax each structure in exactly the
 same way and differ only in the reconstruction before it.
-``relax="standard"`` (the default; ``True`` means the same) reconstructs each
-structure as STARLING always has: the classical-MDS starting point from a full
-eigendecomposition, then up to 300 SMACOF iterations. ``relax="fast"``
-computes only the three eigenvectors the starting point needs and runs 100
-SMACOF iterations, leaving relaxation to finish the fit. SMACOF does most of
-its work in its first few dozen iterations, and relaxation refits every
-structure to its distance map anyway, so this makes the reconstruction about
-4x faster for long sequences without changing the relaxed ensembles: across
-20-380 residues and compact to expanded ensembles they match the standard
-ones in fit to the distance maps, radius of gyration, bond lengths and closest
-contacts. Individual conformations do differ, because each lands on a
-different structure that fits its map about equally well. Structures returned
-without relaxation always use the standard reconstruction.
+``relax="fast"`` (the default from STARLING 3.0.0; ``True`` means the same)
+computes only the three eigenvectors the classical-MDS starting point needs
+and runs 100 SMACOF iterations, leaving relaxation to finish the fit. SMACOF
+does most of its work in its first few dozen iterations, and relaxation refits
+every structure to its distance map anyway. ``relax="full"`` gets the starting
+point from a full eigendecomposition and runs up to 300 SMACOF iterations,
+which makes the reconstruction about 4x slower for long sequences without
+changing the relaxed ensembles: across 20-380 residues and compact to expanded
+ensembles the two modes match in fit to the distance maps, radius of gyration,
+bond lengths and closest contacts. Individual conformations do differ, because
+each lands on a different structure that fits its map about equally well.
+Structures returned without relaxation always use the full reconstruction.
 
-``relax`` has no effect without ``return_structures=True``. With
+``relax`` has no effect with ``return_structures=False``. With
 ``remove_errors=True``, relaxation runs before the 3D error screen, so
 conformations broken by MDS are repaired rather than discarded.
 

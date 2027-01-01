@@ -171,7 +171,15 @@ def handle_input(user_input, invalid_sequence_action="convert", output_name=None
             if user_input.endswith((".fasta", ".FASTA")):
                 # this will throw an error if we have duplicate sequence names, so
                 # don't need to worry about that here.
-                sequence_dict = protfasta.read_fasta(user_input, invalid_sequence_action=invalid_sequence_action)
+                # empty_sequence_action="ignore" (protfasta >= 0.1.28, where the
+                # default became "fail") hands back records that are empty once
+                # converted, so that the changes are reported first and the
+                # check below can reject the record naming the file it is in
+                sequence_dict = protfasta.read_fasta(
+                    user_input,
+                    invalid_sequence_action=invalid_sequence_action,
+                    empty_sequence_action="ignore",
+                )
                 _report_fasta_changes(user_input, sequence_dict, invalid_sequence_action)
 
                 # a record holding only removable characters (e.g. '*') is empty once converted
@@ -300,13 +308,13 @@ def _relaxation_mode(relax):
     Parameters
     ----------
     relax : str or bool
-        "standard", "fast", True (shorthand for "standard", so code written
-        before "fast" existed keeps working) or False.
+        "fast", "full", True (shorthand for the default mode, "fast") or
+        False.
 
     Returns
     -------
     str or bool
-        "standard", "fast", or False for no relaxation.
+        "fast", "full", or False for no relaxation.
 
     Raises
     ------
@@ -314,14 +322,12 @@ def _relaxation_mode(relax):
         If relax is anything else.
     """
     if relax is True:
-        return generation.RELAX_STANDARD
+        return generation.DEFAULT_RELAX_MODE
     if relax is False:
         return False
     if isinstance(relax, str) and relax in generation.RELAX_MODES:
         return relax
-    raise ValueError(
-        f"Error: relax must be 'standard', 'fast', True (the same as 'standard') or False; got {relax!r}."
-    )
+    raise ValueError(f"Error: relax must be 'fast', 'full', True (the same as 'fast') or False; got {relax!r}.")
 
 
 def generate(
@@ -331,7 +337,7 @@ def generate(
     device=None,
     steps=configs.DEFAULT_STEPS,
     sampler=configs.DEFAULT_SAMPLER,
-    return_structures=False,
+    return_structures=True,
     batch_size=configs.DEFAULT_BATCH_SIZE,
     output_directory=None,
     output_name=None,
@@ -345,16 +351,18 @@ def generate(
     encoder_path=None,
     ddpm_path=None,
     remove_errors=False,
-    relax="standard",
+    relax=generation.DEFAULT_RELAX_MODE,
     compile_forces=False,
     seed=None,
+    write_starling_file=True,
 ):
     """
-    Generate STARLING ensembles and distance maps for one or more sequences.
+    Generate STARLING ensembles (distance maps and 3D structures) for one or more sequences.
 
     This is the primary high-level interface for STARLING ensemble generation. It
-    normalizes the provided sequences, runs the diffusion sampler, optionally
-    performs MDS refinement, and returns ensemble objects or writes them to disk.
+    normalizes the provided sequences, runs the diffusion sampler, builds and
+    relaxes the 3D structures (unless ``return_structures`` is ``False``), and
+    returns ensemble objects or writes them to disk.
 
     Parameters
     ----------
@@ -393,9 +401,16 @@ def generate(
         Sampling method: ``'ddim'``, ``'ddpm'``, ``'dpmpp'`` (DPM-Solver++(2M)),
         or ``'plms'``. DPM++ is deterministic after initial noise sampling and
         does not support constraints. DDPM always uses the full training schedule.
-    return_structures : bool, default=False
+    return_structures : bool, default=True
         When ``True`` include 3D coordinate ensembles in the results. These
-        are relaxed with Mpipi-GG by default (see ``relax``).
+        are relaxed with Mpipi-GG by default (see ``relax``). From STARLING
+        3.0.0 this is the default, because these structures are the output
+        to trust ahead of the distance maps: they are refined as they are
+        built, and the helices and folded domains that constraints ask for
+        exist only in them. Reach them through the ``trajectory`` property
+        of the returned Ensemble; the Ensemble's own analysis methods
+        (``radius_of_gyration()`` and so on) work from the distance maps.
+        Pass ``False`` to get the distance maps alone, which is quicker.
     batch_size : int, default=configs.DEFAULT_BATCH_SIZE
         Batch size used for sampling iterations.
     output_directory : str or os.PathLike or None, default=None
@@ -406,7 +421,8 @@ def generate(
         ``<name>_STARLING.xtc`` (see ``pdb_trajectory``). Because sequence
         names become file names, they may not contain a path separator
         (such as ``/``) when an output directory is given; this is checked
-        before any models are loaded.
+        before any models are loaded. See ``write_starling_file`` for
+        saving the structure files without the ``.starling`` file.
     output_name : str or None, default=None
         Override the generated sequence key when a single sequence string is provided.
     return_data : bool, default=True
@@ -455,9 +471,9 @@ def generate(
         on the reconstructed 3D conformers. Because filtering happens before
         anything is written to disk, the saved ``.xtc``/``.pdb`` and
         ``.starling`` outputs contain only clean conformers.
-    relax : str or bool, default="standard"
+    relax : str or bool, default="fast"
         How the 3D conformers are finished when ``return_structures`` is
-        ``True``. With ``"standard"`` or ``"fast"``, the conformers
+        ``True``. With ``"fast"`` or ``"full"``, the conformers
         reconstructed by MDS are relaxed with the Mpipi-GG force field while
         restrained to their STARLING distance maps (see
         :mod:`starling.minimizer`). MDS gets the global shape right but
@@ -466,21 +482,22 @@ def generate(
         bond, angle and dihedral distributions close to those of Mpipi-GG
         simulations while changing the radius of gyration by ~0.3% on
         average. The two modes relax in exactly the same way and differ only
-        in the MDS step before it. ``"standard"`` reconstructs each structure
-        as STARLING always has. ``"fast"`` gets the MDS starting point from
-        only the eigenvectors it needs and runs 100 rather than 300 SMACOF
-        iterations, leaving relaxation to finish the fit; this makes MDS
-        about 4x faster for long sequences. The relaxed ensembles match the
-        standard ones in fit to the distance maps, radius of gyration, bond
+        in the MDS step before it. ``"fast"`` (the default from STARLING
+        3.0.0) gets the MDS starting point from only the eigenvectors it
+        needs and runs 100 SMACOF iterations, leaving relaxation to finish
+        the fit. ``"full"`` gets the starting point from a full
+        eigendecomposition and runs up to 300 SMACOF iterations, which makes
+        MDS about 4x slower for long sequences. The relaxed ensembles from
+        the two match in fit to the distance maps, radius of gyration, bond
         lengths and closest contacts, but individual conformations differ, because
         each lands on a different structure that fits its map about equally
-        well. ``True`` is the same as ``"standard"``; ``False`` returns the
-        raw MDS structures, always made with the standard settings.
+        well. ``True`` is the same as ``"fast"``; ``False`` returns the
+        raw MDS structures, always made with the "full" MDS settings.
         Relaxation runs before the trajectory-level error screen when
         ``remove_errors`` is ``True``, so MDS-broken conformers are repaired
         rather than discarded. Has no effect when ``return_structures`` is
-        ``False``. Relaxation is on by default (as it is for
-        ``starling -r`` on the command line).
+        ``False``. Relaxation is on by default (as it is for ``starling``
+        on the command line).
     compile_forces : bool, default=False
         Fuse CUDA thermalization forces for sustained throughput. Requires
         relaxation (``relax`` not ``False``) and ``return_structures=True``.
@@ -496,6 +513,18 @@ def generate(
         reproducible. Either way, relaxation draws from separate seeds
         derived from ``seed`` (or from ``torch.initial_seed()``), so changing
         ``relax`` or ``return_structures`` never changes the distance maps. Must be a non-negative integer below 2**64.
+    write_starling_file : bool, default=True
+        Whether each ensemble is saved to ``output_directory`` as
+        ``<name>.starling``. With ``False`` only the structure files are
+        saved, and what the ``.starling`` file records besides the distance
+        maps and structures (name, sequence, number of conformations, ionic
+        strength, STARLING version, date and model weights) is added to
+        ``starling_info.txt`` in ``output_directory``, one block per
+        ensemble. That file is appended to, so it keeps a block for every
+        ensemble saved to the directory this way. The distance maps are not
+        saved anywhere in that case. Needs ``return_structures=True``;
+        ignored when ``output_directory`` is ``None`` (``--no-starling`` on
+        the command line).
     encoder_path : str or os.PathLike or None, default=None
         Custom encoder checkpoint path overriding the configured default.
     ddpm_path : str or os.PathLike or None, default=None
@@ -646,12 +675,12 @@ def generate(
     if not isinstance(remove_errors, bool):
         raise ValueError("Error: remove_errors must be True or False.")
 
-    # check relax names a relaxation mode (or is False), and turn True into "standard"
+    # check relax names a relaxation mode (or is False), and turn True into the default mode
     relax = _relaxation_mode(relax)
     if not isinstance(compile_forces, bool):
         raise ValueError("Error: compile_forces must be True or False.")
     if compile_forces and (not relax or not return_structures):
-        raise ValueError("compile_forces requires relaxation (relax='standard' or 'fast') and return_structures=True")
+        raise ValueError("compile_forces requires relaxation (relax='fast' or 'full') and return_structures=True")
 
     # check seed is None or an integer torch.Generator.manual_seed accepts
     # (bool is an int subclass, so it is excluded explicitly)
@@ -663,6 +692,17 @@ def generate(
     # we do this specific sanity check to make the logic later in this function easier
     if return_single_ensemble and return_data is False:
         raise ValueError("Error: requested single ensemble yet also did not request data to be returned.")
+
+    if not isinstance(write_starling_file, bool):
+        raise ValueError(f"Error: write_starling_file must be True or False; got {write_starling_file!r}.")
+
+    # without the .starling file the structure files are the only thing saved,
+    # so there have to be some
+    if output_directory is not None and not write_starling_file and not return_structures:
+        raise ValueError(
+            "Error: write_starling_file=False with return_structures=False would save nothing to the "
+            "output_directory; keep one of the two."
+        )
 
     if return_data is False and output_directory is None:
         raise ValueError(
@@ -698,6 +738,7 @@ def generate(
         relax=relax,
         compile_forces=compile_forces,
         seed=seed,
+        write_starling_file=write_starling_file,
     )
 
     if not return_data:

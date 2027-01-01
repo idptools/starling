@@ -2,7 +2,7 @@ sphinx>=4.0.0
 sphinx_rtd_theme
 numpy
 matplotlib
-protfasta
+protfasta>=0.1.28
 soursop
 scipy
 torch

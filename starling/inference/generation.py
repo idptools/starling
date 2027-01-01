@@ -30,18 +30,24 @@ from starling.structure.helix import build_helices
 from starling.structure.rigid_groups import RigidGroup, build_rigid_groups, impose_on_maps, move_out_of_rigid_groups
 from starling.utilities import (
     MODEL_FLOAT32_MATMUL_PRECISION,
+    append_starling_info,
     float32_matmul_precision,
     symmetrize_tensor_distance_maps,
 )
 
 # Relaxation modes generate() accepts. Both relax every structure in exactly
 # the same way; they differ only in how much work SMACOF does beforehand (see
-# _smacof_settings). "standard" rebuilds each structure as STARLING always
-# has; "fast" starts SMACOF from a faster but equivalent classical-MDS
-# solution and stops it after FAST_RELAX_SMACOF_ITERATIONS iterations.
-RELAX_STANDARD = "standard"
+# _smacof_settings). "fast" starts SMACOF from a faster but equivalent
+# classical-MDS solution and stops it after FAST_RELAX_SMACOF_ITERATIONS
+# iterations, leaving relaxation to finish the fit; "full" starts from a full
+# eigendecomposition and runs SMACOF for DEFAULT_SMACOF_ITERATIONS, which is
+# slower. Relaxed ensembles from the two match (see
+# test_fast_relaxation_matches_full_relaxation in test_smacof_envelope.py),
+# so "fast" is the default from STARLING 3.0.0.
 RELAX_FAST = "fast"
-RELAX_MODES = (RELAX_STANDARD, RELAX_FAST)
+RELAX_FULL = "full"
+RELAX_MODES = (RELAX_FAST, RELAX_FULL)
+DEFAULT_RELAX_MODE = RELAX_FAST
 
 # SMACOF iterations before relax="fast". Relaxation fits each structure to the
 # same distance map again, so SMACOF only needs to get the global shape right
@@ -50,7 +56,7 @@ RELAX_MODES = (RELAX_STANDARD, RELAX_FAST)
 # Across 20-380 residues and compact to expanded ensembles, structures relaxed
 # after 100 iterations fit their maps, and match Rg, bond lengths and
 # closest contacts, as well as those relaxed after DEFAULT_SMACOF_ITERATIONS (see
-# test_fast_relaxation_matches_standard_relaxation in test_smacof_envelope.py).
+# test_fast_relaxation_matches_full_relaxation in test_smacof_envelope.py).
 FAST_RELAX_SMACOF_ITERATIONS = 100
 
 # initialize model_manager singleton. This happens when this module
@@ -550,12 +556,12 @@ def _smacof_settings(relax):
 
     Without relaxation nothing afterwards repairs what a shorter SMACOF run
     leaves behind (compressed bonds in particular), so relax=False uses the
-    standard settings.
+    settings of the "full" mode.
 
     Parameters
     ----------
     relax : str or bool
-        "standard", "fast", or False for no relaxation.
+        "fast", "full", or False for no relaxation.
 
     Returns
     -------
@@ -571,7 +577,7 @@ def _smacof_settings(relax):
     """
     if relax == RELAX_FAST:
         return SUBSPACE_ITERATION, FAST_RELAX_SMACOF_ITERATIONS
-    if relax is False or relax == RELAX_STANDARD:
+    if relax is False or relax == RELAX_FULL:
         return FULL_EIGENDECOMPOSITION, DEFAULT_SMACOF_ITERATIONS
     raise ValueError(f"relax must be one of {RELAX_MODES} or False; got {relax!r}")
 
@@ -612,7 +618,7 @@ def _reconstruct_coordinates(
     Structures are rebuilt by weighted SMACOF, with the settings
     :func:`_smacof_settings` picks for the relaxation mode, then relaxed
     with :func:`_relax_coordinates`, without an intermediate CPU round trip.
-    ``relax`` is "standard", "fast" or False. ``relaxation_seed`` (an int
+    ``relax`` is "fast", "full" or False. ``relaxation_seed`` (an int
     from :func:`_next_relaxation_seed`, or None for torch's global
     generator) seeds the thermalization noise when relaxing; the other
     parameters are as for :func:`_relax_coordinates`. With ``verbose``, also
@@ -838,7 +844,7 @@ def _generate_error_filtered_conformers(
     second stage runs only when ``return_structures`` is True, since without a
     reconstructed trajectory there is nothing for it to inspect.
 
-    If ``relax`` is "standard" or "fast", the reconstructed conformers are
+    If ``relax`` is "fast" or "full", the reconstructed conformers are
     relaxed with Mpipi-GG *before* the trajectory-level screen. Relaxation repairs most
     MDS artefacts (including broken bonds), so those conformers are kept
     rather than discarded, and the screen checks exactly the structures that
@@ -883,7 +889,7 @@ def _generate_error_filtered_conformers(
         for a given sequence.
 
     relax : str or bool
-        "standard" or "fast" (with ``return_structures`` True) relaxes the
+        "fast" or "full" (with ``return_structures`` True) relaxes the
         reconstructed conformers with Mpipi-GG before screening them, after
         the SMACOF settings :func:`_smacof_settings` picks for that mode.
         False skips relaxation. Default False.
@@ -1081,7 +1087,7 @@ def _generate_conformers(
         Most sample-and-filter rounds to try when remove_errors is True.
 
     relax : str or bool
-        "standard", "fast" or False; see :func:`generate_backend`.
+        "fast", "full" or False; see :func:`generate_backend`.
 
     ionic_strength : float
         Ionic strength in mM used for the relaxation.
@@ -1186,6 +1192,7 @@ def generate_backend(
     relax=False,
     compile_forces=False,
     seed=None,
+    write_starling_file=True,
 ):
     """
     Backend function for generating the distance maps using STARLING.
@@ -1295,7 +1302,7 @@ def generate_backend(
         DEFAULT_MAX_ERROR_FILTER_ROUNDS (10).
 
     relax : str or bool, optional
-        "standard" or "fast": if return_structures is True, the
+        "fast" or "full": if return_structures is True, the
         MDS-reconstructed 3D structures are relaxed with Mpipi-GG while
         restrained to their STARLING distance maps (see starling.minimizer).
         This fixes bond lengths and overlapping beads while keeping global
@@ -1303,7 +1310,7 @@ def generate_backend(
         time in SMACOF beforehand (see :func:`_smacof_settings`). False
         skips relaxation. Has no effect if return_structures is False.
         Default is False here; the user-facing generate() defaults to
-        "standard".
+        "fast".
 
     compile_forces : bool, optional
         If True, fuse the CUDA thermalization forces used during relaxation
@@ -1315,6 +1322,16 @@ def generate_backend(
         seeded with it. If None, the sampler draws from torch's global
         generator. Either way relaxation draws from separate seeds (see
         :func:`_relaxation_seed_sequence`). Default is None.
+
+    write_starling_file : bool, optional
+        If True, each ensemble is saved to output_directory as
+        <sequence_name>.starling. If False that file is not written and the
+        metadata it would have held goes into starling_info.txt in
+        output_directory instead (see
+        :func:`starling.utilities.append_starling_info`); this needs
+        return_structures=True, so that the structure files are there to
+        describe. Has no effect if output_directory is None. Default is
+        True.
 
     Returns
     ---------------
@@ -1467,17 +1484,28 @@ def generate_backend(
                 print(f"Saving results to: {os.path.abspath(output_directory)}")
 
             # if we're saving structures do that first;
+            structure_filenames = []
             if return_structures:
-                # this saves both a topology (PDB) and a trajectory (XTC) file
+                # this saves both a topology (PDB) and a trajectory (XTC) file,
+                # or the PDB alone if pdb_trajectory is set
+                structure_prefix = seq_name + "_STARLING"
                 E.save_trajectory(
-                    filename_prefix=os.path.join(output_directory, seq_name + "_STARLING"),
+                    filename_prefix=os.path.join(output_directory, structure_prefix),
                     pdb_trajectory=pdb_trajectory,
                 )
+                structure_filenames.append(structure_prefix + ".pdb")
+                if not pdb_trajectory:
+                    structure_filenames.append(structure_prefix + ".xtc")
 
-            # save full ensemble. The extension is given explicitly because
-            # save() strips whatever follows the last ".", which would otherwise
-            # turn e.g. NP_000537.3 and NP_000537.4 into the same NP_000537.starling
-            E.save(os.path.join(output_directory, f"{seq_name}.starling"), verbose=False)
+            if write_starling_file:
+                # save full ensemble. The extension is given explicitly because
+                # save() strips whatever follows the last ".", which would otherwise
+                # turn e.g. NP_000537.3 and NP_000537.4 into the same NP_000537.starling
+                E.save(os.path.join(output_directory, f"{seq_name}.starling"), verbose=False)
+            else:
+                # no .starling file, so keep the metadata it would have held
+                # next to the structure files
+                append_starling_info(E, seq_name, output_directory, structure_filenames)
 
         ## End of prediction cycle for this sequence
         ## -----------------------------------------

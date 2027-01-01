@@ -1,8 +1,8 @@
 """
 Time STARLING in all three modes and print a comparison table.
 
-Runs, in order: distance maps only, maps plus standard MDS structures
-(relaxed), and maps plus fast MDS structures (relaxed). The models load once,
+Runs, in order: distance maps only, maps plus fast MDS structures
+(relaxed), and maps plus full MDS structures (relaxed). The models load once,
 during the first mode's warm-up.
 
 Usage
